@@ -245,8 +245,52 @@ class GeneSearchAPI:
         print(f"Excel index: {len(out)} total gene rows under {data_dir}")
         return out
 
+    # Per-mouse counts (the "Count per mouse" sheet of each organ workbook), written to
+    # backend/data/count_per_mouse/<Organ>.csv by scripts/import_count_per_mouse.py.
+    # Columns: Gene_symbol, then control_m<n> / 10mg_m<n>; a mouse without a column has no data.
+    _MOUSE_COLUMN = re.compile(r"^(control|10mg)_m(\d+)$")
+
+    def _load_mouse_counts(self) -> Dict[str, Dict[str, Any]]:
+        """{organ (lowercase): {"samples": [(group, mouse)], "rows": {symbol_lower: i}, "values": ndarray}}"""
+        out: Dict[str, Dict[str, Any]] = {}
+        folder = os.path.join(self._data_dir(), "count_per_mouse")
+        for file_path in sorted(glob.glob(os.path.join(folder, "*.csv"))):
+            organ_name = os.path.splitext(os.path.basename(file_path))[0]
+            try:
+                df = pd.read_csv(file_path, dtype=str, keep_default_na=False)
+                columns = [c for c in df.columns[1:] if self._MOUSE_COLUMN.match(c)]
+                samples = [
+                    (m.group(1), f"m{int(m.group(2))}")
+                    for m in (self._MOUSE_COLUMN.match(c) for c in columns)
+                ]
+                values = df[columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+                rows: Dict[str, int] = {}
+                for i, sym in enumerate(df.iloc[:, 0].str.strip()):
+                    if sym:
+                        rows.setdefault(sym.lower(), i)
+                out[organ_name.lower()] = {"samples": samples, "rows": rows, "values": values}
+                print(f"Per-mouse counts: {len(rows)} genes x {len(samples)} mice from {file_path}")
+            except Exception as e:
+                print(f"Error reading per-mouse counts {file_path}: {e}")
+        return out
+
+    def mouse_counts_for(self, organ: str, gene_symbol: str) -> Optional[List[Dict[str, Any]]]:
+        """[{group, mouse, count}] for one organ and gene; None when the organ has no per-mouse table."""
+        table = self._mouse_counts.get(str(organ).strip().lower())
+        if table is None:
+            return None
+        row = table["rows"].get(str(gene_symbol).strip().lower())
+        if row is None:
+            return []
+        return [
+            {"group": group, "mouse": mouse, "count": float(value)}
+            for (group, mouse), value in zip(table["samples"], table["values"][row])
+            if not np.isnan(value)
+        ]
+
     def __init__(self):
         self._disk_records = self._load_disk_records()
+        self._mouse_counts = self._load_mouse_counts()
         self.load_data_to_mongodb()
         self.all_genes = self.load_all_genes()
 
@@ -394,6 +438,7 @@ class GeneSearchAPI:
                 "fold_change": doc.get("fold_change_10_mgkg_vs_control", ""),
                 "lsmean_10mgkg": doc.get("lsmean_10mgkg_10_mgkg_vs_control", ""),
                 "lsmean_control": doc.get("lsmean_control_10_mgkg_vs_control", ""),
+                "mouse_counts": self.mouse_counts_for(doc.get("organ", ""), doc.get("gene_symbol", "")),
             })
         return results
     

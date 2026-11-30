@@ -6,6 +6,8 @@ import { Search } from 'lucide-react';
 import { API_BASE_URL, API_PUBLIC_BASE_URL } from '@/lib/api-base';
 import { PlatformPage } from '@/components/platform/PlatformPage';
 import { siteConfig } from '@/lib/site';
+import { CountPerMousePanel, type MouseCount } from '@/components/chemotox/CountPerMouse';
+
 interface GeneData {
   organ: string;
   gene_symbol: string;
@@ -16,6 +18,8 @@ interface GeneData {
   fold_change: string;
   lsmean_10mgkg: string;
   lsmean_control: string;
+  // null: no per-mouse table for this organ; []: gene not in it; absent: backend predates per-mouse counts
+  mouse_counts?: MouseCount[] | null;
 }
 
 interface SearchResponse {
@@ -558,6 +562,9 @@ export default function GeneSearch() {
             </div>
           </div>
         )}
+
+        {/* Count per Mouse: pick an organ, Control vs 10 mg/kg dot plot */}
+        {searchResults.length > 0 && <CountPerMousePanel results={searchResults} />}
 
         {/* Chart Display */}
         {currentPlot && (

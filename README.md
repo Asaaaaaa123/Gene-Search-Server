@@ -48,6 +48,17 @@ pip install -r backend/requirements.txt -r popcorn/requirements.txt
 
 后端必须以单进程运行（`WORKERS=1`）。在线版本只读取服务器数据目录和合成演示数据，详见 `popcorn/README.md` 的 “Online” 一节。
 
+### 4. ChemoTox Explore 的每只小鼠表达量（Count per mouse）
+
+每个器官的工作簿有两个表：GSA 表（即 `backend/data/<Organ>.xlsx` 中的统计结果）和 “Count per mouse” 表，每只小鼠一列，
+如 `kidney_control_m3`：control 为未处理，10mg 为奥沙利铂 10 mg/kg 处理，m1、m2… 为小鼠编号；缺少的小鼠表示其 RNA 已降解、没有数据。
+用下面的脚本把 count 表导入为 `backend/data/count_per_mouse/<Organ>.csv`（器官名按文件名匹配，也可用 `--organ` 指定），
+重启后端后，ChemoTox Explore 的搜索结果下方会出现 “Count per Mouse” 点图（选择一个器官，对照组和 10 mg/kg 组左右对比）：
+
+```bash
+python backend/scripts/import_count_per_mouse.py "Heart.xlsx" "Kidney.xlsx"
+```
+
 ## 故障排除
 
 ### API 连接问题
