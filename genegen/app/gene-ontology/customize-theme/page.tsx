@@ -20,6 +20,7 @@ import {
   writeStoredCustomTheme,
   type StoredCustomThemePreferences,
 } from '@/lib/theme-preferences-storage';
+import { parseGeneListText } from '@/lib/gene-list-utils';
 import { ThematicGoChartPanel } from '../components/ThematicGoChartPanel';
 import ThemeOverlapNetwork, { type ThemeOverlapData } from '../components/ThemeOverlapNetworkLazy';
 
@@ -48,6 +49,13 @@ const CATEGORY_TO_GO_ASPECT: Record<string, string> = {
   'Molecular Function': 'MF',
   'Cellular Component': 'CC',
 };
+
+/**
+ * The original Thematic GO sample gene list (885 mouse gene symbols, one per line), which the
+ * removed default-theme page offered. Same bytes as genegen/public/885_genes.txt.
+ */
+const SAMPLE_GENE_FILE_URL = '/data/sample-genes-885.txt';
+const SAMPLE_GENE_FILE_NAME = 'sample-genes-885.txt';
 
 /** Predefined themes (keywords must match backend server.py theme definitions). */
 const PREDEFINED_THEME_OPTIONS: ThemeOption[] = [
@@ -97,6 +105,9 @@ function filterThemesToSingleCategory(
 
 export default function CustomizeTheme() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  /** Gene count when the selected file is the built-in sample dataset; null for an uploaded file. */
+  const [sampleGeneCount, setSampleGeneCount] = useState<number | null>(null);
+  const [sampleLoading, setSampleLoading] = useState(false);
   const [selectedThemes, setSelectedThemes] = useState<string[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [results, setResults] = useState<OntologyResult[]>([]);
@@ -244,21 +255,49 @@ export default function CustomizeTheme() {
   // Predefined theme options (module-level constant)
   const themeOptions = PREDEFINED_THEME_OPTIONS;
 
+  /** Use a new gene list and drop everything computed from the previous one. */
+  const selectGeneFile = (file: File, sampleCount: number | null) => {
+    setSelectedFile(file);
+    setSampleGeneCount(sampleCount);
+    setError('');
+    setSuccess('');
+    setResults([]);
+    setSubtermResults([]);
+    setCurrentChart('');
+    setSummaryChart('');
+    setOverlapNetworkData(null);
+  };
+
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
       if (file.type === 'text/plain' || file.name.endsWith('.txt')) {
-        setSelectedFile(file);
-        setError('');
-        setSuccess('');
-        setResults([]);
-        setSubtermResults([]);
-        setCurrentChart('');
-        setSummaryChart('');
+        selectGeneFile(file, null);
       } else {
         setError('Please select a valid text file (.txt)');
         setSelectedFile(null);
+        setSampleGeneCount(null);
       }
+    }
+  };
+
+  /** Load the original sample gene list as the selected file, unchanged, so no upload is needed. */
+  const handleUseSampleDataset = async () => {
+    setSampleLoading(true);
+    setError('');
+    try {
+      const response = await fetch(SAMPLE_GENE_FILE_URL);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      const geneCount = parseGeneListText(await blob.text()).length;
+      if (geneCount === 0) throw new Error('the file contains no gene symbols');
+      // Clear the hidden input so choosing the same upload again still fires onChange.
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      selectGeneFile(new File([blob], SAMPLE_GENE_FILE_NAME, { type: 'text/plain' }), geneCount);
+    } catch (e) {
+      setError(`Could not load the sample dataset: ${e instanceof Error ? e.message : 'Unknown error'}`);
+    } finally {
+      setSampleLoading(false);
     }
   };
 
@@ -808,22 +847,44 @@ export default function CustomizeTheme() {
                   <label className="block text-sm font-medium text-gray-700 mb-2">
                     Gene List File (.txt)
                   </label>
-                  <div className="flex items-center space-x-4">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       onClick={handleFileUpload}
                       className="px-4 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700 transition-colors"
                     >
                       Choose File
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUseSampleDataset()}
+                      disabled={sampleLoading || isAnalyzing}
+                      className="px-4 py-2 bg-white border border-blue-300 text-blue-700 rounded-md hover:bg-blue-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {sampleLoading ? 'Loading sample…' : 'Use sample dataset'}
+                    </button>
+                    <a
+                      href={SAMPLE_GENE_FILE_URL}
+                      download={SAMPLE_GENE_FILE_NAME}
+                      className="text-sm text-blue-600 hover:text-blue-800 underline underline-offset-2"
+                    >
+                      Download sample file
+                    </a>
                     {selectedFile && (
                       <span className="text-sm text-gray-600">
                         Selected: {selectedFile.name}
+                        {sampleGeneCount !== null && ` (sample dataset, ${sampleGeneCount} genes)`}
                       </span>
                     )}
                   </div>
                   <p className="text-sm text-gray-500 mt-2">
-                    Upload a text file containing one gene symbol per line
+                    Upload a text file containing one gene symbol per line, or use the sample dataset:
+                    the original Thematic GO example list of 885 mouse genes.
                   </p>
+                  {sampleGeneCount !== null && selectedThemes.length === 0 && (
+                    <p className="mt-3 text-sm text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-3 py-2" role="status">
+                      Sample dataset loaded. Next, select one or more themes below, then click &quot;Analyze Genes&quot;.
+                    </p>
+                  )}
                 </div>
 
                 <input
@@ -1133,7 +1194,7 @@ export default function CustomizeTheme() {
                   <div className="bg-blue-50 rounded-lg p-6">
                     <h3 className="text-lg font-semibold text-blue-900 mb-3">How to Use</h3>
                     <div className="text-blue-800 space-y-2 text-sm">
-                      <p>1. Upload your gene list file (.txt format)</p>
+                      <p>1. Upload your gene list file (.txt format), or click &quot;Use sample dataset&quot;</p>
                       <p>2. Select the themes you want to analyze</p>
                       <p>3. Click &quot;Analyze Genes&quot; to perform the analysis</p>
                       <p>4. Select a theme from the left panel to generate detailed charts</p>
