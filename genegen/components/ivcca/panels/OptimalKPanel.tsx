@@ -2,7 +2,12 @@
 
 import { useMemo } from 'react';
 import { ArrowRight, Play } from 'lucide-react';
-import { Chart, ExportMenu, useChartExport } from '../Chart';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import type { ChartFormatSpec } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
+import { Chart, ExportMenu, revisionKey, useChartExport } from '../Chart';
+import { ivccaTitleKey, useIvccaTitleScope } from '../chartTitleScope';
 import { ivccaApi } from '../api';
 import type { OptimalClustersResponse } from '../api';
 import { useIvcca, useToolState } from '../store';
@@ -25,7 +30,26 @@ import { RequireCorrelation } from './common';
 type OptimalKState = { maxK: number; result: OptimalClustersResponse | null };
 const INITIAL: OptimalKState = { maxK: 10, result: null };
 
+/** Format of the elbow curve; the silhouette curve has its own (same elements, its own settings). */
+export const ELBOW_SPEC: ChartFormatSpec = {
+  id: 'ivcca.optimal-k.elbow',
+  name: 'Elbow curve',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'labels'],
+  targetLabels: { labels: 'Best-k label' },
+  text: { labels: { fontSize: 12, fontColor: INK.primary } },
+  title: 'optional',
+  colors: [{ key: 'line', label: 'Line', default: SERIES[0] }],
+};
+
+export const SILHOUETTE_SPEC: ChartFormatSpec = {
+  ...ELBOW_SPEC,
+  id: 'ivcca.optimal-k.silhouette',
+  name: 'Silhouette analysis',
+};
+
 function CurveChart({
+  spec,
   title,
   subtitle,
   x,
@@ -33,8 +57,8 @@ function CurveChart({
   best,
   yTitle,
   exportName,
-  color,
 }: {
+  spec: ChartFormatSpec;
   title: string;
   subtitle: string;
   x: number[];
@@ -42,9 +66,14 @@ function CurveChart({
   best: number;
   yTitle: string;
   exportName: string;
-  color: string;
 }) {
   const { onInitialized, exportAs } = useChartExport(exportName);
+  const { format, applied, setFormat, reset } = useChartFormat(spec);
+  const drawer = useChartFormatDrawer(spec.id);
+  const saving = useExportAction(exportAs);
+  // A custom title stays with the dataset and analysis scope it was written for.
+  const titleKey = ivccaTitleKey(useIvccaTitleScope(), title);
+  const color = applied.colors.line;
   const bestIdx = x.indexOf(best);
   const data = useMemo(
     () => [
@@ -76,6 +105,7 @@ function CurveChart({
   );
   const layout = useMemo(
     () => ({
+      // The zoom belongs to the curve: a new evaluation starts from the whole curve, a new line colour keeps it.
       margin: { l: 64, r: 16, t: 16, b: 52 },
       showlegend: false,
       xaxis: { title: { text: 'Number of clusters k' }, dtick: 1, showgrid: false, zeroline: false },
@@ -92,17 +122,46 @@ function CurveChart({
                 arrowcolor: INK.muted,
                 ax: 28,
                 ay: -28,
-                font: { size: 12, color: INK.primary },
+                // its font is the chart format's "Best-k label" style
                 bgcolor: '#ffffff',
               },
             ]
           : [],
     }),
-    [yTitle, best, bestIdx, y],
+    [x, yTitle, best, bestIdx, y],
   );
   return (
-    <Card title={title} subtitle={subtitle} actions={<ExportMenu onExport={exportAs} />}>
-      <Chart data={data} layout={layout} height={340} onInitialized={onInitialized} />
+    <Card
+      title={title}
+      subtitle={subtitle}
+      actions={
+        <>
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} chartName={title} />
+          <ExportMenu onExport={exportAs} />
+        </>
+      }
+    >
+      <Chart
+        data={data}
+        layout={layout}
+        height={340}
+        onInitialized={onInitialized}
+        format={{ spec, value: applied, defaultTitle: title, titleKey }}
+      />
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={spec.name}>
+        <ChartFormatPanel
+          spec={spec}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={title}
+          titleKey={titleKey}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+          notice={saving.notice}
+        />
+      </ChartFormatDrawer>
     </Card>
   );
 }
@@ -175,6 +234,7 @@ function OptimalK() {
           </div>
           <div className="grid gap-4 xl:grid-cols-2">
             <CurveChart
+              spec={ELBOW_SPEC}
               title="Elbow curve"
               subtitle="log of within-cluster sum of squares"
               x={res.k_range}
@@ -182,9 +242,9 @@ function OptimalK() {
               best={res.optimal_k_elbow}
               yTitle="log(inertia)"
               exportName="ivcca_elbow"
-              color={SERIES[0]}
             />
             <CurveChart
+              spec={SILHOUETTE_SPEC}
               title="Silhouette analysis"
               subtitle="mean silhouette width — higher is better separated"
               x={res.k_range}
@@ -192,7 +252,6 @@ function OptimalK() {
               best={res.optimal_k_silhouette}
               yTitle="Silhouette"
               exportName="ivcca_silhouette"
-              color={SERIES[0]}
             />
           </div>
           <Card className="mt-4" title="All tested k">

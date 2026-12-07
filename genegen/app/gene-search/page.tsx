@@ -1,11 +1,23 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { Search } from 'lucide-react';
 import { API_BASE_URL, API_PUBLIC_BASE_URL } from '@/lib/api-base';
+import { downloadChartFromBase64, type ChartExportFormat } from '@/lib/chart-style';
 import { PlatformPage } from '@/components/platform/PlatformPage';
 import { siteConfig } from '@/lib/site';
+import { ServerChartPanel } from '@/components/charts/ServerChartPanel';
+import { sanitizeChartFormat, type ChartFormat } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
+import {
+  CHEMOTOX_CHARTS,
+  FOLD_CHANGE_SPEC,
+  LSMEAN_10MGKG_SPEC,
+  LSMEAN_CONTROL_SPEC,
+  chemoToxChartQuery,
+  type ChemoToxChartKind,
+} from '@/components/chemotox/chartSpecs';
 import { CountPerMousePanel, type MouseCount } from '@/components/chemotox/CountPerMouse';
 
 interface GeneData {
@@ -34,6 +46,47 @@ interface SearchResponse {
 interface PlotResponse {
   gene_symbol: string;
   image_base64: string;
+  // What the server drew; servers from before chart formats leave these out (and always send a JPEG).
+  format?: ChartExportFormat;
+  media_type?: string;
+}
+
+/** The chart on screen: which chart and which gene (Apply and Save redraw this, not the search box). */
+interface DrawnChart {
+  kind: ChemoToxChartKind;
+  gene: string;
+  src: string;
+}
+
+/** Message for a chart request that failed. */
+function chartErrorMessage(kind: ChemoToxChartKind, error: unknown): string {
+  if (error instanceof Error) {
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') {
+      return 'Chart generation timed out. Please try again.';
+    }
+    if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
+      return 'Unable to connect to the server. Please check your connection and try again.';
+    }
+  }
+  return `Failed to generate ${CHEMOTOX_CHARTS[kind].errorName} plot`;
+}
+
+/** Asks the server for a chart of `gene` drawn with `format` (sanitized), as `fileFormat`. */
+async function fetchChart(
+  kind: ChemoToxChartKind,
+  gene: string,
+  format: ChartFormat,
+  fileFormat: ChartExportFormat,
+): Promise<PlotResponse> {
+  const query = chemoToxChartQuery(kind, gene, format, fileFormat);
+  const response = await fetch(`${API_BASE_URL}${CHEMOTOX_CHARTS[kind].path}?${query}`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(20000) // 20 second timeout for chart generation
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP error! status: ${response.status}`);
+  }
+  return response.json();
 }
 
 export default function GeneSearch() {
@@ -42,12 +95,24 @@ export default function GeneSearch() {
   // Gene search functionality
   const [selectedGeneSymbol, setSelectedGeneSymbol] = useState<string>('');
   const [searchResults, setSearchResults] = useState<GeneData[]>([]);
-  const [currentPlot, setCurrentPlot] = useState<string>('');
-  const [plotTitle, setPlotTitle] = useState<string>('');
+  const [chart, setChart] = useState<DrawnChart | null>(null);
+  const [chartError, setChartError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [isGeneratingPlot, setIsGeneratingPlot] = useState<boolean>(false);
   const [apiStatus, setApiStatus] = useState<'checking' | 'connected' | 'disconnected'>('checking');
   const [connectionDetails, setConnectionDetails] = useState<string>('');
+  // Every chart request gets a number: an answer that arrives after a newer request or a new search is dropped.
+  const chartRequest = useRef(0);
+
+  // Each chart keeps its own format (saved in this browser).
+  const foldChangeFormat = useChartFormat(FOLD_CHANGE_SPEC);
+  const lsmeanControlFormat = useChartFormat(LSMEAN_CONTROL_SPEC);
+  const lsmean10mgkgFormat = useChartFormat(LSMEAN_10MGKG_SPEC);
+  const chartFormats = {
+    'fold-change': foldChangeFormat,
+    'lsmean-control': lsmeanControlFormat,
+    'lsmean-10mgkg': lsmean10mgkgFormat,
+  };
 
   // Safe number formatting function
   const safeNumberFormat = (value: any, decimals: number = 3): string => {
@@ -114,8 +179,10 @@ export default function GeneSearch() {
     setIsSearching(true);
     setError('');
     setSearchResults([]);
-    setCurrentPlot('');
-    setPlotTitle('');
+    chartRequest.current += 1;
+    setChart(null);
+    setChartError(null);
+    setIsGeneratingPlot(false);
 
     try {
       console.log('Searching for gene:', selectedGeneSymbol);
@@ -197,133 +264,79 @@ export default function GeneSearch() {
     }
   };
 
-  const showFoldChange = async () => {
-    if (!selectedGeneSymbol) {
-      setError('Please enter a gene symbol');
-      return;
-    }
+  /** The format a chart is requested with, read at the click (the drawn format lags 150 ms behind edits). */
+  const requestFormat = (kind: ChemoToxChartKind): ChartFormat => {
+    const { format, applied } = chartFormats[kind];
+    // A value still being typed (a half-entered colour) keeps its last valid value.
+    return sanitizeChartFormat(CHEMOTOX_CHARTS[kind].spec, format, applied);
+  };
 
+  /**
+   * Draws a chart (PNG) and remembers which chart and gene it shows, for Apply and Save. A failure is shown by
+   * `showError`: on the page for a new chart, in the chart's panel for Apply.
+   */
+  const drawChart = async (
+    kind: ChemoToxChartKind,
+    gene: string,
+    format: ChartFormat,
+    showError: (message: string) => void,
+  ) => {
+    const request = ++chartRequest.current;
     setIsGeneratingPlot(true);
-    setError('');
 
     try {
-      const response = await fetch(`${API_BASE_URL}/api/gene/symbol/showFoldChange?gene_symbol=${selectedGeneSymbol}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(20000) // 20 second timeout for chart generation
-      });
-      
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      
-      const data: PlotResponse = await response.json();
-      setCurrentPlot(`data:image/jpeg;base64,${data.image_base64}`);
-      setPlotTitle(`Fold Change for ${selectedGeneSymbol}`);
+      const data = await fetchChart(kind, gene, format, 'png');
+      if (request !== chartRequest.current) return;
+      setChart({ kind, gene, src: `data:${data.media_type ?? 'image/jpeg'};base64,${data.image_base64}` });
     } catch (error) {
-      console.error('Error generating fold change plot:', error);
-      if (error instanceof Error) {
-        if (error.name === 'AbortError') {
-          setError('Chart generation timed out. Please try again.');
-        } else if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
-          setError('Unable to connect to the server. Please check your connection and try again.');
-        } else {
-          setError('Failed to generate fold change plot');
-        }
-      } else {
-        setError('Failed to generate fold change plot');
-      }
+      if (request !== chartRequest.current) return;
+      console.error(`Error generating ${CHEMOTOX_CHARTS[kind].errorName} plot:`, error);
+      showError(chartErrorMessage(kind, error));
     } finally {
-      setIsGeneratingPlot(false);
+      if (request === chartRequest.current) setIsGeneratingPlot(false);
     }
   };
 
-  const showLSMeanControl = async () => {
-    if (!selectedGeneSymbol) {
+  // Saved files are drawn by the server as well (PNG, PDF or SVG), with the format the panel shows.
+  const chartSave = useExportAction(async (fileFormat: ChartExportFormat) => {
+    if (!chart) throw new Error('There is no chart to save.');
+    const { kind, gene } = chart;
+    let data: PlotResponse;
+    try {
+      data = await fetchChart(kind, gene, requestFormat(kind), fileFormat);
+    } catch (error) {
+      console.error(`Error saving ${CHEMOTOX_CHARTS[kind].errorName} plot:`, error);
+      throw new Error(chartErrorMessage(kind, error));
+    }
+    if (data.format !== fileFormat) {
+      throw new Error('The server could not make this file type. It may need an update.');
+    }
+    downloadChartFromBase64(data.image_base64, fileFormat, CHEMOTOX_CHARTS[kind].filename(gene), data.media_type);
+  });
+
+  const showChart = (kind: ChemoToxChartKind) => {
+    const gene = selectedGeneSymbol.trim();
+    if (!gene) {
       setError('Please enter a gene symbol');
       return;
     }
 
-    setIsGeneratingPlot(true);
     setError('');
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/gene/symbol/showLSMeanControl?gene_symbol=${selectedGeneSymbol}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(20000) // 20 second timeout for chart generation
-      });
-      
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      
-      const data: PlotResponse = await response.json();
-      setCurrentPlot(`data:image/jpeg;base64,${data.image_base64}`);
-      setPlotTitle(`LSmean(Control) for ${selectedGeneSymbol}`);
-    } catch (error) {
-      console.error('Error generating LSmean(Control) plot:', error);
-      if (error instanceof Error) {
-        if (error.name === 'AbortError') {
-          setError('Chart generation timed out. Please try again.');
-        } else if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
-          setError('Unable to connect to the server. Please check your connection and try again.');
-        } else {
-          setError('Failed to generate LSmean(Control) plot');
-        }
-      } else {
-        setError('Failed to generate LSmean(Control) plot');
-      }
-    } finally {
-      setIsGeneratingPlot(false);
-    }
+    setChartError(null);
+    chartSave.clearError();
+    void drawChart(kind, gene, requestFormat(kind), setError);
   };
 
-  const showLSMean10mgkg = async () => {
-    if (!selectedGeneSymbol) {
-      setError('Please enter a gene symbol');
-      return;
-    }
+  const applyChart = () => {
+    if (!chart) return;
+    setChartError(null);
+    chartSave.clearError();
+    void drawChart(chart.kind, chart.gene, requestFormat(chart.kind), setChartError);
+  };
 
-    setIsGeneratingPlot(true);
-    setError('');
-
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/gene/symbol/showLSMeanTenMgKg?gene_symbol=${selectedGeneSymbol}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(20000) // 20 second timeout for chart generation
-      });
-      
-      if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
-      }
-      
-      const data: PlotResponse = await response.json();
-      setCurrentPlot(`data:image/jpeg;base64,${data.image_base64}`);
-      setPlotTitle(`LSmean(10mg/kg) for ${selectedGeneSymbol}`);
-    } catch (error) {
-      console.error('Error generating LSmean(10mg/kg) plot:', error);
-      if (error instanceof Error) {
-        if (error.name === 'AbortError') {
-          setError('Chart generation timed out. Please try again.');
-        } else if (error.message.includes('Failed to fetch') || error.message.includes('NetworkError')) {
-          setError('Unable to connect to the server. Please check your connection and try again.');
-        } else {
-          setError('Failed to generate LSmean(10mg/kg) plot');
-        }
-      } else {
-        setError('Failed to generate LSmean(10mg/kg) plot');
-      }
-    } finally {
-      setIsGeneratingPlot(false);
-    }
+  const saveChart = (fileFormat: ChartExportFormat) => {
+    setChartError(null);
+    void chartSave.run(fileFormat);
   };
 
   const apiStatusBadge = (
@@ -480,21 +493,21 @@ export default function GeneSearch() {
               <h4 className="text-lg font-medium text-gray-900 mb-4">Generate Charts</h4>
               <div className="flex flex-wrap gap-3">
                 <button
-                  onClick={showFoldChange}
+                  onClick={() => showChart('fold-change')}
                   disabled={isGeneratingPlot}
                   className="px-4 py-2 bg-green-600 text-white font-medium rounded-lg hover:bg-green-700 disabled:opacity-50 transition-colors"
                 >
                   {isGeneratingPlot ? 'Generating...' : 'Show Fold Change'}
                 </button>
                 <button
-                  onClick={showLSMeanControl}
+                  onClick={() => showChart('lsmean-control')}
                   disabled={isGeneratingPlot}
                   className="px-4 py-2 bg-purple-600 text-white font-medium rounded-lg hover:bg-purple-700 disabled:opacity-50 transition-colors"
                 >
                   {isGeneratingPlot ? 'Generating...' : 'Show LSmean (Control)'}
                 </button>
                 <button
-                  onClick={showLSMean10mgkg}
+                  onClick={() => showChart('lsmean-10mgkg')}
                   disabled={isGeneratingPlot}
                   className="px-4 py-2 bg-orange-600 text-white font-medium rounded-lg hover:bg-orange-700 disabled:opacity-50 transition-colors"
                 >
@@ -566,17 +579,24 @@ export default function GeneSearch() {
         {/* Count per Mouse: pick an organ, Control vs 10 mg/kg dot plot */}
         {searchResults.length > 0 && <CountPerMousePanel results={searchResults} />}
 
-        {/* Chart Display */}
-        {currentPlot && (
-          <div className="bg-white rounded-2xl shadow-lg border border-gray-100 p-6 mb-8">
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">{plotTitle}</h3>
-            <div className="flex justify-center">
-              <img 
-                src={currentPlot} 
-                alt={plotTitle}
-                className="max-w-full h-auto rounded-lg shadow-sm"
-              />
-            </div>
+        {/* Chart Display: the chart the server drew, with its Appearance panel (Apply changes, Save chart) */}
+        {chart && (
+          <div className="mb-8">
+            <ServerChartPanel
+              title={CHEMOTOX_CHARTS[chart.kind].defaultTitle(chart.gene)}
+              subtitle={CHEMOTOX_CHARTS[chart.kind].description}
+              chartSrc={chart.src}
+              loading={isGeneratingPlot}
+              exporting={chartSave.exporting}
+              spec={CHEMOTOX_CHARTS[chart.kind].spec}
+              format={chartFormats[chart.kind].format}
+              onChange={chartFormats[chart.kind].setFormat}
+              onReset={chartFormats[chart.kind].reset}
+              defaultTitle={CHEMOTOX_CHARTS[chart.kind].defaultTitle(chart.gene)}
+              onApply={applyChart}
+              onExport={saveChart}
+              error={chartError ?? chartSave.error}
+            />
           </div>
         )}
 

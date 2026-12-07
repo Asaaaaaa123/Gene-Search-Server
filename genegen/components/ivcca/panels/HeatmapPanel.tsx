@@ -2,9 +2,14 @@
 
 import { useMemo, useState } from 'react';
 import { Crosshair, Download, Save, X } from 'lucide-react';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import type { ChartFormat, ChartFormatSpec } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
 import { cn } from '@/lib/utils';
-import { Chart, ExportMenu, useChartExport } from '../Chart';
+import { Chart, ExportMenu, revisionKey, useChartExport } from '../Chart';
 import type { ChartEvent } from '../Chart';
+import { ivccaTitleKey, useIvccaTitleScope } from '../chartTitleScope';
 import { useDraft, useElementWidth, useViewportHeight } from '../hooks';
 import {
   autoRange,
@@ -73,6 +78,53 @@ const INITIAL: HeatmapState = {
 
 const DEFAULT_MAX_GENES = 600;
 
+/** Plotly config of the heatmaps: zoom by dragging a box (not the mouse wheel); a double-click shows all. */
+const HEATMAP_CONFIG = { scrollZoom: false, doubleClick: 'reset' };
+
+/**
+ * Format of the heatmap, shared by the main heatmap and the left one of the side-by-side view (one format,
+ * one Format button per chart). The palette is not part of it: see HEATMAP_PANEL_SPECS.
+ */
+export const HEATMAP_SPEC: ChartFormatSpec = {
+  id: 'ivcca.heatmap',
+  name: 'Correlation heatmap',
+  fonts: 'browser',
+  targets: ['title', 'ticks', 'legend'],
+  targetLabels: { ticks: 'Gene labels', legend: 'Colour bar' },
+  text: { legend: { fontSize: 11 } },
+  title: 'optional',
+  autoTickSize: true,
+};
+
+type PaletteKind = 'diverging' | 'sequential';
+
+function paletteOptions(kind: PaletteKind) {
+  return (Object.keys(PALETTES) as PaletteId[])
+    .filter((p) => PALETTES[p].kind === kind)
+    .map((p) => ({ value: p, label: PALETTES[p].label }));
+}
+
+/** Palettes for r (diverging) and |r| (sequential): the Palette control and the format panel offer these. */
+const PALETTE_OPTIONS: Record<PaletteKind, Array<{ value: PaletteId; label: string }>> = {
+  diverging: paletteOptions('diverging'),
+  sequential: paletteOptions('sequential'),
+};
+
+/**
+ * HEATMAP_SPEC plus the palette, for the format panel only (the format store always gets HEATMAP_SPEC).
+ * The palette stays in the tool state with the Palette control, so the two always show the same value.
+ */
+const HEATMAP_PANEL_SPECS: Record<PaletteKind, ChartFormatSpec> = {
+  diverging: {
+    ...HEATMAP_SPEC,
+    palette: { label: 'Palette', options: PALETTE_OPTIONS.diverging, default: INITIAL.divergingPalette },
+  },
+  sequential: {
+    ...HEATMAP_SPEC,
+    palette: { label: 'Palette', options: PALETTE_OPTIONS.sequential, default: INITIAL.sequentialPalette },
+  },
+};
+
 const ORDER_LABEL: Record<HeatmapOrder, string> = {
   original: 'Original order',
   sorted: 'Sorted by mean |r|',
@@ -94,6 +146,7 @@ function HeatmapFigure({
   grid,
   view,
   state,
+  update,
   width,
   height,
   onCellClick,
@@ -103,15 +156,44 @@ function HeatmapFigure({
   grid: HeatmapGrid;
   view: View;
   state: HeatmapState;
+  update: (p: Partial<HeatmapState>) => void;
   width: number;
   height: number;
   onCellClick: (a: number, b: number) => void;
   exportName: string;
 }) {
   const { onInitialized, exportAs } = useChartExport(exportName);
+  const { format, applied, setFormat, reset } = useChartFormat(HEATMAP_SPEC);
+  const drawer = useChartFormatDrawer(HEATMAP_SPEC.id);
+  const saving = useExportAction(exportAs);
+  const title = viewTitle(view);
+  // A custom title stays with the dataset and analysis scope it was written for.
+  const titleKey = ivccaTitleKey(useIvccaTitleScope(), title);
   const k = grid.indices.length;
+  const paletteKind: PaletteKind = view.abs ? 'sequential' : 'diverging';
   const paletteId = view.abs ? state.sequentialPalette : state.divergingPalette;
   const palette = PALETTES[paletteId];
+
+  // The format panel offers this chart's palette while the Palette control shows it too (both follow
+  // Values). The left heatmap of the side-by-side view always shows r, so while Values is |r| its panel
+  // has no palette: the |r| palettes would not change it.
+  const paletteInPanel = view.abs === (state.values === 'abs');
+  const panelSpec = paletteInPanel ? HEATMAP_PANEL_SPECS[paletteKind] : HEATMAP_SPEC;
+  const panelFormat: ChartFormat = paletteInPanel ? { ...format, palette: paletteId } : format;
+  const changeFormat = (next: ChartFormat) => {
+    if (paletteInPanel && next.palette !== paletteId) {
+      const picked = PALETTE_OPTIONS[paletteKind].find((option) => option.value === next.palette)?.value;
+      if (picked) update(view.abs ? { sequentialPalette: picked } : { divergingPalette: picked });
+      return;
+    }
+    const rest = { ...next };
+    delete rest.palette; // kept in the tool state, not in the format
+    setFormat(rest);
+  };
+  const resetFormat = () => {
+    reset();
+    update({ divergingPalette: INITIAL.divergingPalette, sequentialPalette: INITIAL.sequentialPalette });
+  };
 
   const [zmin, zmax] = useMemo(() => {
     if (state.range === 'auto') return autoRange(grid, view.abs);
@@ -172,12 +254,14 @@ function HeatmapFigure({
         ygap: k <= 40 ? 1 : 0,
         hoverongaps: false,
         hovertemplate: `<b>%{y}</b> × <b>%{x}</b><br>${view.abs ? '|r|' : 'r'} = %{z:.3f}<extra></extra>`,
+        // The colour bar's title and tick labels take the chart format's "Colour bar" style; the sizes here
+        // (12 / 11 px) are the default look, and the title keeps that proportion to the tick labels' size.
         colorbar: {
-          title: { text: view.abs ? '|r|' : 'r', side: 'top', font: { size: 12, color: INK.secondary } },
+          title: { text: view.abs ? '|r|' : 'r', side: 'top', font: { size: 12 } },
           thickness: 12,
           len: 0.75,
           outlinewidth: 0,
-          tickfont: { size: 11, color: INK.secondary },
+          tickfont: { size: 11 },
           x: 1.02,
           xanchor: 'left',
         },
@@ -188,12 +272,16 @@ function HeatmapFigure({
 
   const layout = useMemo(
     () => ({
+      // The zoom belongs to the cells shown: a new grid (genes, order, values, triangle, threshold) starts from
+      // the whole matrix, while a new palette or colour range keeps the zoom.
       // r reserves the colour bar; width − height = 56 keeps the plot area square
       margin: { l: 12, r: 64, t: 8, b: 12 },
+      // Gene labels: this size fits the cells while the format's "Automatic size" is on; the font and
+      // colour (and a size set by hand) come from the chart format.
       xaxis: {
         type: 'category',
         showticklabels: showLabels,
-        tickfont: { size: tickSize, color: INK.secondary },
+        tickfont: { size: tickSize },
         tickangle: -90,
         tickmode: state.labels === 'all' ? 'linear' : 'auto',
         dtick: state.labels === 'all' ? 1 : undefined,
@@ -208,7 +296,7 @@ function HeatmapFigure({
         type: 'category',
         autorange: 'reversed',
         showticklabels: showLabels,
-        tickfont: { size: tickSize, color: INK.secondary },
+        tickfont: { size: tickSize },
         tickmode: state.labels === 'all' ? 'linear' : 'auto',
         dtick: state.labels === 'all' ? 1 : undefined,
         showgrid: false,
@@ -222,16 +310,21 @@ function HeatmapFigure({
       shapes,
       dragmode: 'zoom',
     }),
-    [showLabels, tickSize, state.labels, shapes],
+    [grid, showLabels, tickSize, state.labels, shapes],
   );
 
   return (
     <Card
-      title={viewTitle(view)}
+      title={title}
       subtitle={`${k.toLocaleString()} of ${matrix.n.toLocaleString()} genes${
         state.minAbs > 0 ? ` · |r| ≥ ${state.minAbs.toFixed(2)}` : ''
       } · scale ${fmt.num(zmin, 2)} to ${fmt.num(zmax, 2)}`}
-      actions={<ExportMenu onExport={exportAs} />}
+      actions={
+        <>
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} chartName={title} />
+          <ExportMenu onExport={exportAs} />
+        </>
+      }
       bodyClassName="p-2"
       className="shrink-0"
       style={{ width: width + 18 }}
@@ -242,16 +335,31 @@ function HeatmapFigure({
         height={height}
         width={width}
         onInitialized={onInitialized}
-        config={{ scrollZoom: false, doubleClick: 'reset' }}
+        config={HEATMAP_CONFIG}
         onClick={(e: ChartEvent) => {
           const pt = e.points?.[0] as { pointIndex?: number[]; pointNumber?: number[] } | undefined;
           const idx = pt?.pointIndex ?? pt?.pointNumber;
           if (Array.isArray(idx) && idx.length === 2) onCellClick(grid.indices[idx[0]], grid.indices[idx[1]]);
         }}
+        format={{ spec: HEATMAP_SPEC, value: applied, defaultTitle: title, titleKey }}
       />
       <p className="px-2 pb-1 pt-1 text-xs text-slate-500">
         Drag to zoom · double-click to reset · click a cell to inspect the gene pair
       </p>
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={HEATMAP_SPEC.name}>
+        <ChartFormatPanel
+          spec={panelSpec}
+          format={panelFormat}
+          onChange={changeFormat}
+          onReset={resetFormat}
+          defaultTitle={title}
+          titleKey={titleKey}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+          notice={saving.notice}
+        />
+      </ChartFormatDrawer>
     </Card>
   );
 }
@@ -618,9 +726,7 @@ function HeatmapWorkspace({ matrix }: { matrix: MatrixData }) {
           <SelectInput
             value={abs ? state.sequentialPalette : state.divergingPalette}
             onChange={(v) => update(abs ? { sequentialPalette: v as PaletteId } : { divergingPalette: v as PaletteId })}
-            options={(Object.keys(PALETTES) as PaletteId[])
-              .filter((p) => PALETTES[p].kind === (abs ? 'sequential' : 'diverging'))
-              .map((p) => ({ value: p, label: PALETTES[p].label }))}
+            options={PALETTE_OPTIONS[abs ? 'sequential' : 'diverging']}
           />
         </Field>
         <Field label="Colour range" hint="Auto-contrast stretches the palette over the 2nd–98th percentile of the displayed values — useful when most correlations are strong.">
@@ -696,6 +802,7 @@ function HeatmapWorkspace({ matrix }: { matrix: MatrixData }) {
             grid={leftGrid}
             view={leftView}
             state={state}
+            update={update}
             width={figureWidth}
             height={figureHeight}
             onCellClick={onCellClick}
@@ -708,6 +815,7 @@ function HeatmapWorkspace({ matrix }: { matrix: MatrixData }) {
             grid={mainGrid}
             view={mainView}
             state={state}
+            update={update}
             width={figureWidth}
             height={figureHeight}
             onCellClick={onCellClick}

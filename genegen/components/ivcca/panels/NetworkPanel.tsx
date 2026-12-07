@@ -2,6 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Maximize2, Save } from 'lucide-react';
+import type { ChartExportFormat } from '@/lib/chart-style';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { exportRasterImage } from '@/components/charts/export';
+import { cssFontFamily, resolveTitle, titleBandHeight, type ChartFormatSpec } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
 import { Chart, ExportMenu, loadPlotly, useChartExport } from '../Chart';
 import { useDraft, useViewportHeight } from '../hooks';
 import { downloadText, matchGenes, toCsv, topPairs } from '../matrix';
@@ -9,18 +15,24 @@ import {
   DEFAULT_CAMERA,
   EDGE_PX,
   NODE_PX,
+  TITLE_INSET_PX,
+  TITLE_TOP_PX,
   WHOLE_VIEW_DISTANCE,
   buildGraph,
   cameraLookingAt,
   distance3,
+  drawTitledImage,
   easeInOutCubic,
   forceLayout,
   interpolateCamera,
+  labelSizeStep,
   lerp,
+  loadImage,
   networkEncoding,
+  networkStylesheet,
   toSceneCoords,
 } from '../network';
-import type { Camera, Graph } from '../network';
+import type { Camera, Graph, ImageTitle } from '../network';
 import { GeneCombobox, GeneSetPicker, selectedSets } from '../pickers';
 import { useIvcca, useToolState } from '../store';
 import { INK, SERIES, clusterColor, fmt } from '../theme';
@@ -32,6 +44,7 @@ import {
   DataTable,
   EmptyState,
   Field,
+  InlineError,
   Menu,
   Notice,
   Segmented,
@@ -41,6 +54,82 @@ import {
   ToolHeader,
 } from '../ui';
 import { RequireMatrix } from './common';
+
+/* ------------------------------------------------------------------ */
+/* Chart formats                                                       */
+/* ------------------------------------------------------------------ */
+
+const EDGE_COLORS = [
+  { key: 'positive', label: 'Positive r edges', default: SERIES[7] },
+  { key: 'negative', label: 'Negative r edges', default: SERIES[0] },
+];
+
+/** 2D network (Cytoscape canvas): its title is HTML above the canvas and is drawn into exported images. */
+export const NETWORK_2D_SPEC: ChartFormatSpec = {
+  id: 'ivcca.network.2d',
+  name: 'Network (2D)',
+  fonts: 'browser',
+  targets: ['title', 'labels'],
+  targetLabels: { labels: 'Gene labels' },
+  // labels of the best connected genes are up to 5 px larger
+  text: { labels: { fontSize: 9, fontColor: INK.primary } },
+  title: 'optional',
+  colors: EDGE_COLORS,
+  formats: ['png', 'pdf'],
+};
+
+/** 3D network (Plotly): the focused gene's label is 3 px larger than its partners' (and bold). */
+export const NETWORK_3D_SPEC: ChartFormatSpec = {
+  id: 'ivcca.network.3d',
+  name: 'Network (3D)',
+  fonts: 'browser',
+  targets: ['title', 'legend', 'labels'],
+  targetLabels: { labels: 'Gene labels' },
+  text: { labels: { fontSize: 11, fontColor: INK.primary } },
+  title: 'optional',
+  colors: EDGE_COLORS,
+};
+
+/** Exported images of the 2D network are drawn at 3× the on-screen size. */
+const NETWORK_IMAGE_SCALE = 3;
+
+/**
+ * A chart's Format button and drawer. It is mounted with the view it formats, so its drawer closes when
+ * the view goes away, and it reads the format itself, so editing it does not re-render the whole tool.
+ */
+function NetworkFormat({
+  spec,
+  defaultTitle,
+  onExport,
+  exportNote,
+}: {
+  spec: ChartFormatSpec;
+  defaultTitle: string;
+  onExport: (format: ChartExportFormat) => Promise<unknown>;
+  exportNote?: string;
+}) {
+  const { format, setFormat, reset } = useChartFormat(spec);
+  const drawer = useChartFormatDrawer(spec.id);
+  const saving = useExportAction(onExport);
+  return (
+    <>
+      <ChartFormatButton open={drawer.open} onClick={drawer.toggle} />
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={spec.name}>
+        <ChartFormatPanel
+          spec={spec}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={defaultTitle}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+          exportNote={exportNote}
+        />
+      </ChartFormatDrawer>
+    </>
+  );
+}
 
 type NetworkState = {
   scope: 'all' | 'set';
@@ -86,21 +175,25 @@ function nodeColor(graph: Graph, g: number, colorBy: NetworkState['colorBy'], ma
 
 type CyCore = {
   destroy: () => void;
-  png: (opts: Record<string, unknown>) => string;
+  png: (opts: { full?: boolean; scale?: number; bg?: string; output: 'blob' }) => Blob;
   fit: (eles?: unknown, padding?: number) => void;
+  resize: () => void;
+  style: () => { fromJson: (json: unknown) => { update: () => void } };
   $id: (id: string) => { length: number; closedNeighborhood: () => { addClass: (c: string) => void }; select: () => void };
   elements: () => { removeClass: (c: string) => void; addClass: (c: string) => void };
   on: (evt: string, selectorOrHandler: unknown, handler?: unknown) => void;
   animate: (opts: Record<string, unknown>) => void;
 };
 
-function Network2D({
+export function Network2D({
   matrix,
   graph,
   state,
   height,
   onSelect,
   cyRef,
+  title,
+  titleRef,
 }: {
   matrix: MatrixData;
   graph: Graph;
@@ -108,12 +201,37 @@ function Network2D({
   height: number;
   onSelect: (g: number | null) => void;
   cyRef: React.MutableRefObject<CyCore | null>;
+  /** The card's title (the default in-chart title). */
+  title: string;
+  /** Receives the in-chart title as exported images draw it (null while it is hidden). */
+  titleRef: React.MutableRefObject<ImageTitle | null>;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const [laying, setLaying] = useState(true);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const maxDegree = Math.max(1, ...graph.degree.values());
+
+  const { applied } = useChartFormat(NETWORK_2D_SPEC);
+  const labels = applied.text.labels;
+  const { positive, negative } = applied.colors;
+  const stylesheet = useMemo(
+    () =>
+      networkStylesheet({
+        labelFont: cssFontFamily(labels.fontFamily),
+        labelSize: labels.fontSize,
+        labelColor: labels.fontColor,
+        positiveEdge: positive,
+        negativeEdge: negative,
+      }),
+    [labels.fontFamily, labels.fontSize, labels.fontColor, positive, negative],
+  );
+  const stylesheetRef = useRef(stylesheet);
+  stylesheetRef.current = stylesheet;
+
+  const band = titleBandHeight(NETWORK_2D_SPEC, applied);
+  const titleStyle = applied.text.title;
+  const shownTitle = band > 0 ? resolveTitle(applied, title) : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -137,7 +255,8 @@ function Network2D({
               color: nodeColor(graph, g, state.colorBy, maxDegree),
               // dot area ∝ number of correlated genes
               size: lerp(NODE_PX['2d'], t),
-              fontSize: Math.round(9 + 5 * t),
+              // label size = base size from the format + this step
+              labelStep: labelSizeStep(t),
             },
             classes: hubs.has(g) ? 'hub' : '',
           };
@@ -164,43 +283,7 @@ function Network2D({
         minZoom: 0.1,
         maxZoom: 6,
         wheelSensitivity: 0.25,
-        style: [
-          {
-            selector: 'node',
-            style: {
-              'background-color': 'data(color)',
-              width: 'data(size)',
-              height: 'data(size)',
-              'border-width': 1.5,
-              'border-color': '#ffffff',
-              label: '',
-              'font-size': 'data(fontSize)',
-              'font-family': 'ui-sans-serif, system-ui, sans-serif',
-              color: INK.primary,
-              'text-valign': 'top',
-              'text-margin-y': -3,
-              'text-background-color': '#ffffff',
-              'text-background-opacity': 0.8,
-              'text-background-padding': '1px',
-              'z-index': 200,
-            },
-          },
-          { selector: 'node.hub', style: { label: 'data(label)' } },
-          {
-            selector: 'edge',
-            style: {
-              width: 'data(width)',
-              'line-color': SERIES[7],
-              opacity: 'data(opacity)',
-              'z-index': 'data(z)',
-              'curve-style': 'haystack',
-            },
-          },
-          { selector: 'edge[sign = "neg"]', style: { 'line-color': SERIES[0] } },
-          { selector: '.faded', style: { opacity: 0.08 } },
-          { selector: 'node.focus', style: { label: 'data(label)', 'border-color': INK.primary, 'border-width': 2.5, 'z-index': 10 } },
-          { selector: 'node.neighbour', style: { label: 'data(label)' } },
-        ],
+        style: stylesheetRef.current,
         layout: {
           name: 'cose',
           animate: false,
@@ -234,6 +317,33 @@ function Network2D({
 
   useEffect(() => () => cyRef.current?.destroy(), [cyRef]);
 
+  // A format change restyles the network in place: building it again would run the random layout again.
+  useEffect(() => {
+    if (!laying) cyRef.current?.style().fromJson(stylesheet).update();
+  }, [stylesheet, laying, cyRef]);
+
+  // The title band moves the canvas down: Cytoscape measures its position again, so clicks still hit genes.
+  useEffect(() => {
+    if (!laying) cyRef.current?.resize();
+  }, [band, laying, cyRef]);
+
+  // Exported images draw the title as it is shown.
+  useEffect(() => {
+    titleRef.current =
+      shownTitle === null
+        ? null
+        : {
+            text: shownTitle,
+            font: cssFontFamily(titleStyle.fontFamily),
+            size: titleStyle.fontSize,
+            color: titleStyle.fontColor,
+            band,
+          };
+    return () => {
+      titleRef.current = null;
+    };
+  }, [titleRef, shownTitle, titleStyle.fontFamily, titleStyle.fontSize, titleStyle.fontColor, band]);
+
   // Highlight the selected gene's neighbourhood.
   useEffect(() => {
     const cy = cyRef.current;
@@ -253,13 +363,31 @@ function Network2D({
   }, [state.selected, laying, cyRef]);
 
   return (
-    <div className="relative" style={{ height }}>
-      {/* Cytoscape forces position: relative on its container, so size it explicitly */}
-      <div ref={container} style={{ height, width: '100%' }} />
-      {laying && (
-        <div className="absolute inset-0 flex items-center justify-center bg-white/70 text-sm text-slate-500">Laying out network…</div>
+    <>
+      {shownTitle !== null && (
+        // In-chart title: a band above the canvas, so the network keeps its size
+        <p
+          className="truncate font-bold"
+          style={{
+            height: band,
+            padding: `${TITLE_TOP_PX}px ${TITLE_INSET_PX}px 0`,
+            fontFamily: cssFontFamily(titleStyle.fontFamily),
+            fontSize: titleStyle.fontSize,
+            lineHeight: 1.3,
+            color: titleStyle.fontColor,
+          }}
+        >
+          {shownTitle}
+        </p>
       )}
-    </div>
+      <div className="relative" style={{ height }}>
+        {/* Cytoscape forces position: relative on its container, so size it explicitly */}
+        <div ref={container} style={{ height, width: '100%' }} />
+        {laying && (
+          <div className="absolute inset-0 flex items-center justify-center bg-white/70 text-sm text-slate-500">Laying out network…</div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -270,6 +398,10 @@ function Network2D({
 /** Explains the encodings with sample dots and lines drawn at their real on-screen scale. */
 function NetworkLegend({ graph, view }: { graph: Graph; view: '2d' | '3d' }) {
   const enc = useMemo(() => networkEncoding(graph), [graph]);
+  // line colours of the view on screen (each view has its own format)
+  const colors2d = useChartFormat(NETWORK_2D_SPEC).applied.colors;
+  const colors3d = useChartFormat(NETWORK_3D_SPEC).applied.colors;
+  const lineColors = view === '2d' ? colors2d : colors3d;
   const [dMin, dMax] = enc.degreeRange;
   const [rMin, rMax] = enc.rRange;
   const degrees = [...new Set([dMin, Math.round((dMin + dMax) / 2), dMax])];
@@ -305,11 +437,11 @@ function NetworkLegend({ graph, view }: { graph: Graph; view: '2d' | '3d' }) {
         <p className="mb-2 font-semibold text-slate-700">Line colour</p>
         <div className="flex items-center gap-4">
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-[3px] w-6 rounded-full" style={{ background: SERIES[7] }} />
+            <span className="h-[3px] w-6 rounded-full" style={{ background: lineColors.positive }} />
             positive r
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="h-[3px] w-6 rounded-full" style={{ background: SERIES[0] }} />
+            <span className="h-[3px] w-6 rounded-full" style={{ background: lineColors.negative }} />
             negative r
           </span>
         </div>
@@ -330,7 +462,12 @@ type Point3 = number[];
  * Edge traces for the 3D view. Plotly draws one line width per trace, so edges are
  * grouped into |r| bands (thin → thick) per sign; each sign gets exactly one legend entry.
  */
-function edgeTraces(edges: Graph['edges'], positions: Map<number, Point3>, enc: ReturnType<typeof networkEncoding>) {
+function edgeTraces(
+  edges: Graph['edges'],
+  positions: Map<number, Point3>,
+  enc: ReturnType<typeof networkEncoding>,
+  colors: { positive: string; negative: string },
+) {
   const traces: Array<Record<string, unknown>> = [];
   for (const sign of ['pos', 'neg'] as const) {
     let legendShown = false;
@@ -359,7 +496,7 @@ function edgeTraces(edges: Graph['edges'], positions: Map<number, Point3>, enc: 
         x,
         y,
         z,
-        line: { color: sign === 'pos' ? SERIES[7] : SERIES[0], width: lerp(EDGE_PX['3d'], t) },
+        line: { color: sign === 'pos' ? colors.positive : colors.negative, width: lerp(EDGE_PX['3d'], t) },
         opacity: 0.3 + 0.5 * t,
         hoverinfo: 'skip',
       });
@@ -371,24 +508,34 @@ function edgeTraces(edges: Graph['edges'], positions: Map<number, Point3>, enc: 
 
 const FLY_MS = 900;
 
-function Network3D({
+export function Network3D({
   matrix,
   graph,
   state,
   height,
   onSelect,
+  title,
 }: {
   matrix: MatrixData;
   graph: Graph;
   state: NetworkState;
   height: number;
   onSelect: (g: number | null) => void;
+  /** The card's title (the default in-chart title). */
+  title: string;
 }) {
   const { onInitialized: registerExport, exportAs } = useChartExport('ivcca_network_3d');
   const gdRef = useRef<HTMLElement | null>(null);
   const positions = useMemo(() => forceLayout(graph.nodes, graph.edges, 3, graph.nodes.length > 500 ? 120 : 200), [graph]);
   const maxDegree = Math.max(1, ...graph.degree.values());
   const enc = useMemo(() => networkEncoding(graph), [graph]);
+
+  // Format: only colours and the focused gene's label size change the traces (never their number or order).
+  const { applied } = useChartFormat(NETWORK_3D_SPEC);
+  const { positive, negative } = applied.colors;
+  const edgeColors = useMemo(() => ({ positive, negative }), [positive, negative]);
+  const labelSize = applied.text.labels.fontSize;
+  const band = titleBandHeight(NETWORK_3D_SPEC, applied);
 
   // The scene box always spans the whole network, so camera coordinates stay valid while zooming onto one gene.
   const ranges = useMemo<Array<[number, number]>>(() => {
@@ -434,7 +581,7 @@ function Network3D({
 
   // Whole network ("context"): always the first traces, so a flight can fade them by index.
   const context = useMemo(() => {
-    const traces = edgeTraces(graph.edges, positions, enc);
+    const traces = edgeTraces(graph.edges, positions, enc, edgeColors);
     traces.push({
       type: 'scatter3d',
       mode: 'markers',
@@ -451,7 +598,7 @@ function Network3D({
     });
     return traces;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [graph, positions, enc, matrix, state.colorBy, maxDegree]);
+  }, [graph, positions, enc, matrix, state.colorBy, maxDegree, edgeColors]);
   const contextOpacity = useMemo(() => context.map((t) => (t.opacity as number | undefined) ?? 1), [context]);
 
   // The focused gene's own network, drawn above the context.
@@ -472,7 +619,7 @@ function Network3D({
       traces.push({ type: 'scatter3d', mode: 'lines', name: 'Between partners', x, y, z, line: { color: INK.other, width: 1.5 }, opacity: 0.35, hoverinfo: 'skip' });
     }
     // while focused, the gene's own links carry the Positive/Negative legend entries
-    traces.push(...edgeTraces(ego.own, positions, enc));
+    traces.push(...edgeTraces(ego.own, positions, enc, edgeColors));
     const partners = [...ego.partners.keys()];
     traces.push({
       type: 'scatter3d',
@@ -498,14 +645,15 @@ function Network3D({
       z: at([focus], 2),
       text: [`<b>${matrix.genes[focus]}</b>`],
       textposition: 'top center',
-      textfont: { size: 14, color: INK.primary },
+      // a size array is kept by the chart format, which sets the partners' label size
+      textfont: { size: [labelSize + 3], color: INK.primary },
       marker: { size: sizeOf(focus) + 4, color: colorOf(focus), line: { color: INK.primary, width: 3 }, opacity: 1 },
       hovertemplate: `<b>${matrix.genes[focus]}</b><br>correlated with ${ego.partners.size} genes<extra></extra>`,
       showlegend: false,
     });
     return traces;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, ego, positions, enc, matrix, state.colorBy, maxDegree]);
+  }, [focus, ego, positions, enc, matrix, state.colorBy, maxDegree, edgeColors, labelSize]);
 
   const data = useMemo(
     () => [
@@ -607,16 +755,27 @@ function Network3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [graph]);
 
-  const axis = (k: number) => ({
-    showgrid: false,
-    zeroline: false,
-    showticklabels: false,
-    showbackground: false,
-    showspikes: false,
-    title: { text: '' },
-    range: ranges[k],
-    autorange: false,
-  });
+  const layout = useMemo(() => {
+    const axis = (k: number) => ({
+      showgrid: false,
+      zeroline: false,
+      showticklabels: false,
+      showbackground: false,
+      showspikes: false,
+      title: { text: '' },
+      range: ranges[k],
+      autorange: false,
+    });
+    return {
+      // an in-chart title starts where the card's title does
+      margin: { l: band > 0 ? TITLE_INSET_PX : 0, r: 0, t: 0, b: 0 },
+      scene: { xaxis: axis(0), yaxis: axis(1), zaxis: axis(2), aspectmode: 'cube', camera: restCamera },
+      // keeps the user's own rotation across re-renders; the flights set the camera explicitly
+      uirevision: 'network-3d',
+      legend: { x: 0, y: 1, bgcolor: 'rgba(255,255,255,0.85)' },
+      showlegend: true,
+    };
+  }, [ranges, restCamera, band]);
 
   return (
     <div className="relative">
@@ -631,12 +790,14 @@ function Network3D({
           </Btn>
         </div>
       )}
-      <div className="absolute right-2 top-2 z-10">
+      <div className="absolute right-2 top-2 z-10 flex items-center gap-2">
+        <NetworkFormat spec={NETWORK_3D_SPEC} defaultTitle={title} onExport={exportAs} />
         <ExportMenu onExport={exportAs} />
       </div>
       <Chart
         data={data}
         height={height}
+        format={{ spec: NETWORK_3D_SPEC, value: applied, defaultTitle: title }}
         onInitialized={(figure, gd) => {
           gdRef.current = gd;
           registerExport(figure, gd);
@@ -647,14 +808,7 @@ function Network3D({
           const gene = nodeTraces.get(pt.curveNumber)?.[pt.pointNumber];
           if (gene !== undefined && gene !== focus) onSelect(gene);
         }}
-        layout={{
-          margin: { l: 0, r: 0, t: 0, b: 0 },
-          scene: { xaxis: axis(0), yaxis: axis(1), zaxis: axis(2), aspectmode: 'cube', camera: restCamera },
-          // keeps the user's own rotation across re-renders; the flights set the camera explicitly
-          uirevision: 'network-3d',
-          legend: { x: 0, y: 1, bgcolor: 'rgba(255,255,255,0.85)' },
-          showlegend: true,
-        }}
+        layout={layout}
       />
     </div>
   );
@@ -668,6 +822,8 @@ function NetworkView({ matrix }: { matrix: MatrixData }) {
   const { geneSets, addGeneSets } = useIvcca();
   const [state, update] = useToolState<NetworkState>('network', INITIAL);
   const cyRef = useRef<CyCore | null>(null);
+  /** The 2D network's in-chart title as exports draw it (kept up to date by Network2D). */
+  const titleRef = useRef<ImageTitle | null>(null);
   const vh = useViewportHeight();
   const [saved, setSaved] = useState(false);
 
@@ -718,15 +874,18 @@ function NetworkView({ matrix }: { matrix: MatrixData }) {
       toCsv([['gene', 'degree', 'strength', 'component'], ...hubs.map((h) => [matrix.genes[h.g], h.degree, Number(h.strength.toFixed(4)), h.component])]),
       `ivcca_network_nodes_r${threshold.toFixed(2)}.csv`,
     );
-  const exportPng = () => {
+  /** Saves the whole 2D network at 3× (PNG, or a PDF page holding the PNG), with its in-chart title if shown. */
+  const exportImage = async (format: ChartExportFormat) => {
     const cy = cyRef.current;
-    if (!cy) return;
-    const uri = cy.png({ full: true, scale: 3, bg: '#ffffff' });
-    const a = document.createElement('a');
-    a.href = uri;
-    a.download = `ivcca_network_r${threshold.toFixed(2)}.png`;
-    a.click();
+    if (!cy) throw new Error('The network has not finished drawing yet.');
+    if (format === 'svg') throw new Error('SVG is not available for the 2D network.');
+    const png = cy.png({ full: true, scale: NETWORK_IMAGE_SCALE, bg: '#ffffff', output: 'blob' });
+    const title = titleRef.current;
+    const image = title ? drawTitledImage(await loadImage(png), title, NETWORK_IMAGE_SCALE) : png;
+    await exportRasterImage(image, format, `ivcca_network_r${threshold.toFixed(2)}`, { pixelRatio: NETWORK_IMAGE_SCALE });
   };
+  const imageExport = useExportAction(exportImage);
+  const cardTitle = `${state.view === '2d' ? 'Force-directed layout' : '3D force layout'} · |r| ≥ ${threshold.toFixed(2)}`;
   const saveLargestComponent = () => {
     const members = graph.nodes.filter((g) => graph.component.get(g) === 1);
     addGeneSets([{ name: `Network module 1 (|r| ≥ ${threshold.toFixed(2)}, ${members.length} genes)`, genes: members.map((g) => matrix.genes[g]), source: 'cluster' }]);
@@ -745,13 +904,19 @@ function NetworkView({ matrix }: { matrix: MatrixData }) {
             label="Export"
             icon={<Download className="h-3.5 w-3.5" />}
             items={[
-              ...(state.view === '2d' ? [{ label: 'Network image', hint: 'PNG 3×', onSelect: exportPng }] : []),
+              ...(state.view === '2d'
+                ? [
+                    { label: 'Network image', hint: 'PNG 3×', onSelect: () => void imageExport.run('png') },
+                    { label: 'Network image (PDF)', hint: 'PDF', onSelect: () => void imageExport.run('pdf') },
+                  ]
+                : []),
               { label: 'Edge list', hint: 'CSV', onSelect: exportEdges },
               { label: 'Node table', hint: 'CSV', onSelect: exportNodes },
             ]}
           />
         }
       />
+      <InlineError message={imageExport.error} onDismiss={imageExport.clearError} />
 
       <ControlBar>
         <Field label="Genes">
@@ -853,7 +1018,7 @@ function NetworkView({ matrix }: { matrix: MatrixData }) {
       ) : (
         <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
           <Card
-            title={`${state.view === '2d' ? 'Force-directed layout' : '3D force layout'} · |r| ≥ ${threshold.toFixed(2)}`}
+            title={cardTitle}
             subtitle={
               state.view === '2d'
                 ? 'Scroll to zoom · drag nodes · click a gene to highlight its neighbours'
@@ -861,17 +1026,34 @@ function NetworkView({ matrix }: { matrix: MatrixData }) {
             }
             actions={
               state.view === '2d' ? (
-                <Btn size="sm" icon={<Maximize2 className="h-3.5 w-3.5" />} onClick={() => { update({ selected: null }); cyRef.current?.fit(undefined, 30); }}>
-                  Fit
-                </Btn>
+                <>
+                  <NetworkFormat
+                    spec={NETWORK_2D_SPEC}
+                    defaultTitle={cardTitle}
+                    onExport={exportImage}
+                    exportNote="SVG is not available: the 2D network is drawn on a canvas, so it is saved as an image (PNG, or a PDF holding the PNG)."
+                  />
+                  <Btn size="sm" icon={<Maximize2 className="h-3.5 w-3.5" />} onClick={() => { update({ selected: null }); cyRef.current?.fit(undefined, 30); }}>
+                    Fit
+                  </Btn>
+                </>
               ) : undefined
             }
             bodyClassName="p-0"
           >
             {state.view === '2d' ? (
-              <Network2D matrix={matrix} graph={graph} state={view} height={height} onSelect={(g) => update({ selected: g })} cyRef={cyRef} />
+              <Network2D
+                matrix={matrix}
+                graph={graph}
+                state={view}
+                height={height}
+                onSelect={(g) => update({ selected: g })}
+                cyRef={cyRef}
+                title={cardTitle}
+                titleRef={titleRef}
+              />
             ) : (
-              <Network3D matrix={matrix} graph={graph} state={view} height={height} onSelect={(g) => update({ selected: g })} />
+              <Network3D matrix={matrix} graph={graph} state={view} height={height} onSelect={(g) => update({ selected: g })} title={cardTitle} />
             )}
             <NetworkLegend graph={graph} view={state.view} />
           </Card>

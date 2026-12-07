@@ -442,8 +442,13 @@ class GeneSearchAPI:
             })
         return results
     
-    def create_fold_change_plot(self, gene_symbol: str) -> str:
-        """Create fold change plot and return as base64 string"""
+    def create_fold_change_plot(
+        self, gene_symbol: str, style: Optional[Dict[str, Any]] = None, fmt: str = 'png'
+    ) -> Tuple[str, str]:
+        """Create fold change plot; returns (base64, media type). See render_organ_bar_chart for `style` / `fmt`."""
+        opts = style or {}
+        up_color = chemotox_hex_color(opts.get('bar_color'), '#0000ff')
+        down_color = chemotox_hex_color(opts.get('bar_color_negative'), '#ff0000')
         docs = self._raw_docs_for_gene(gene_symbol)
         organs = []
         fold_changes = []
@@ -459,36 +464,24 @@ class GeneSearchAPI:
                 
                 # Color based on fold change sign
                 if fold_change >= 0:
-                    colors.append('blue')
+                    colors.append(up_color)
                 else:
-                    colors.append('red')
+                    colors.append(down_color)
             except (ValueError, TypeError):
                 continue
         
         if not organs:
             raise HTTPException(status_code=404, detail="No data found for this gene symbol")
-        
-        # Create the plot
-        fig, ax = plt.subplots(figsize=(10, 6))
-        bars = ax.bar(organs, fold_changes, color=colors)
-        ax.set_title(f'Fold Change for {gene_symbol}')
-        ax.set_xlabel('Organ')
-        ax.set_ylabel('Fold Change')
-        ax.tick_params(axis='x', rotation=45)
-        ax.grid(True, axis='y')
-        plt.tight_layout()
-        
-        # Convert to base64
-        buffer = io.BytesIO()
-        plt.savefig(buffer, format='jpg', dpi=300, bbox_inches='tight')
-        buffer.seek(0)
-        image_base64 = base64.b64encode(buffer.getvalue()).decode()
-        plt.close()
-        
-        return image_base64
-    
-    def create_lsmean_control_plot(self, gene_symbol: str) -> str:
-        """Create LSmean(Control) plot and return as base64 string"""
+
+        title = chemotox_chart_title(opts.get('chart_title_override'), f'Fold Change for {gene_symbol}')
+        return render_organ_bar_chart(organs, fold_changes, colors, title, 'Fold Change', opts.get('text_styles'), fmt)
+
+    def create_lsmean_control_plot(
+        self, gene_symbol: str, style: Optional[Dict[str, Any]] = None, fmt: str = 'png'
+    ) -> Tuple[str, str]:
+        """Create LSmean(Control) plot; returns (base64, media type). See render_organ_bar_chart."""
+        opts = style or {}
+        bar_color = chemotox_hex_color(opts.get('bar_color'), '#0000ff')
         docs = self._raw_docs_for_gene(gene_symbol)
         organs = []
         lsmeans = []
@@ -504,28 +497,16 @@ class GeneSearchAPI:
         
         if not organs:
             raise HTTPException(status_code=404, detail="No data found for this gene symbol")
-        
-        # Create the plot
-        fig, ax = plt.subplots(figsize=(10, 6))
-        ax.bar(organs, lsmeans, color='blue')
-        ax.set_title(f'LSmean(Control) for {gene_symbol}')
-        ax.set_xlabel('Organ')
-        ax.set_ylabel('LSmean (Control)')
-        ax.tick_params(axis='x', rotation=45)
-        ax.grid(True, axis='y')
-        plt.tight_layout()
-        
-        # Convert to base64
-        buffer = io.BytesIO()
-        plt.savefig(buffer, format='jpg', dpi=300, bbox_inches='tight')
-        buffer.seek(0)
-        image_base64 = base64.b64encode(buffer.getvalue()).decode()
-        plt.close()
-        
-        return image_base64
-    
-    def create_lsmean_10mgkg_plot(self, gene_symbol: str) -> str:
-        """Create LSmean(10mg/kg) plot and return as base64 string"""
+
+        title = chemotox_chart_title(opts.get('chart_title_override'), f'LSmean(Control) for {gene_symbol}')
+        return render_organ_bar_chart(organs, lsmeans, bar_color, title, 'LSmean (Control)', opts.get('text_styles'), fmt)
+
+    def create_lsmean_10mgkg_plot(
+        self, gene_symbol: str, style: Optional[Dict[str, Any]] = None, fmt: str = 'png'
+    ) -> Tuple[str, str]:
+        """Create LSmean(10mg/kg) plot; returns (base64, media type). See render_organ_bar_chart."""
+        opts = style or {}
+        bar_color = chemotox_hex_color(opts.get('bar_color'), '#008000')
         docs = self._raw_docs_for_gene(gene_symbol)
         organs = []
         lsmeans = []
@@ -541,25 +522,9 @@ class GeneSearchAPI:
         
         if not organs:
             raise HTTPException(status_code=404, detail="No data found for this gene symbol")
-        
-        # Create the plot
-        fig, ax = plt.subplots(figsize=(10, 6))
-        ax.bar(organs, lsmeans, color='green')
-        ax.set_title(f'LSmean(10mg/kg) for {gene_symbol}')
-        ax.set_xlabel('Organ')
-        ax.set_ylabel('LSmean (10mg/kg)')
-        ax.tick_params(axis='x', rotation=45)
-        ax.grid(True, axis='y')
-        plt.tight_layout()
-        
-        # Convert to base64
-        buffer = io.BytesIO()
-        plt.savefig(buffer, format='jpg', dpi=300, bbox_inches='tight')
-        buffer.seek(0)
-        image_base64 = base64.b64encode(buffer.getvalue()).decode()
-        plt.close()
-        
-        return image_base64
+
+        title = chemotox_chart_title(opts.get('chart_title_override'), f'LSmean(10mg/kg) for {gene_symbol}')
+        return render_organ_bar_chart(organs, lsmeans, bar_color, title, 'LSmean (10mg/kg)', opts.get('text_styles'), fmt)
 
     def add_gene(self, gene_data: GeneData) -> Dict:
         """Add a new gene to MongoDB with duplicate prevention"""
@@ -647,42 +612,80 @@ async def search_gene_symbol(gene_symbol: str = Query(..., description="Gene sym
     return {"gene_symbol": gene_symbol, "data": results}
 
 @app.get("/api/gene/symbol/showFoldChange")
-async def show_fold_change(gene_symbol: str = Query(..., description="Gene symbol to plot fold change for")):
-    """Get fold change plot as base64 encoded image"""
+async def show_fold_change(
+    gene_symbol: str = Query(..., description="Gene symbol to plot fold change for"),
+    text_styles: Optional[str] = Query(None, description="JSON text styles of title / axis / ticks"),
+    bar_color: Optional[str] = Query(None, description="Colour of up-regulated bars (#RRGGBB)"),
+    bar_color_negative: Optional[str] = Query(None, description="Colour of down-regulated bars (#RRGGBB)"),
+    chart_title_override: Optional[str] = Query(None, description="Chart title instead of the default one"),
+    chart_format: Optional[str] = Query(None, description="png (default), pdf or svg"),
+):
+    """Get fold change plot as base64 encoded image (PNG unless chart_format asks for PDF or SVG)"""
     if not gene_symbol:
         raise HTTPException(status_code=400, detail="Gene symbol is required")
     
     try:
-        image_base64 = gene_api.create_fold_change_plot(gene_symbol)
-        return {"gene_symbol": gene_symbol, "image_base64": image_base64}
+        fmt = normalize_chart_format(chart_format)
+        style = {
+            'text_styles': parse_chemotox_text_styles(text_styles),
+            'bar_color': bar_color,
+            'bar_color_negative': bar_color_negative,
+            'chart_title_override': chart_title_override,
+        }
+        image_base64, media_type = gene_api.create_fold_change_plot(gene_symbol, style, fmt)
+        return {"gene_symbol": gene_symbol, "image_base64": image_base64, "format": fmt, "media_type": media_type}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error creating plot: {str(e)}")
 
 @app.get("/api/gene/symbol/showLSMeanControl")
-async def show_lsmean_control(gene_symbol: str = Query(..., description="Gene symbol to plot LSmean(Control) for")):
-    """Get LSmean(Control) plot as base64 encoded image"""
+async def show_lsmean_control(
+    gene_symbol: str = Query(..., description="Gene symbol to plot LSmean(Control) for"),
+    text_styles: Optional[str] = Query(None, description="JSON text styles of title / axis / ticks"),
+    bar_color: Optional[str] = Query(None, description="Bar colour (#RRGGBB)"),
+    chart_title_override: Optional[str] = Query(None, description="Chart title instead of the default one"),
+    chart_format: Optional[str] = Query(None, description="png (default), pdf or svg"),
+):
+    """Get LSmean(Control) plot as base64 encoded image (PNG unless chart_format asks for PDF or SVG)"""
     if not gene_symbol:
         raise HTTPException(status_code=400, detail="Gene symbol is required")
     
     try:
-        image_base64 = gene_api.create_lsmean_control_plot(gene_symbol)
-        return {"gene_symbol": gene_symbol, "image_base64": image_base64}
+        fmt = normalize_chart_format(chart_format)
+        style = {
+            'text_styles': parse_chemotox_text_styles(text_styles),
+            'bar_color': bar_color,
+            'chart_title_override': chart_title_override,
+        }
+        image_base64, media_type = gene_api.create_lsmean_control_plot(gene_symbol, style, fmt)
+        return {"gene_symbol": gene_symbol, "image_base64": image_base64, "format": fmt, "media_type": media_type}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error creating plot: {str(e)}")
 
 @app.get("/api/gene/symbol/showLSMeanTenMgKg")
-async def show_lsmean_ten_mgkg(gene_symbol: str = Query(..., description="Gene symbol to plot LSmean(10mg/kg) for")):
-    """Get LSmean(10mg/kg) plot as base64 encoded image"""
+async def show_lsmean_ten_mgkg(
+    gene_symbol: str = Query(..., description="Gene symbol to plot LSmean(10mg/kg) for"),
+    text_styles: Optional[str] = Query(None, description="JSON text styles of title / axis / ticks"),
+    bar_color: Optional[str] = Query(None, description="Bar colour (#RRGGBB)"),
+    chart_title_override: Optional[str] = Query(None, description="Chart title instead of the default one"),
+    chart_format: Optional[str] = Query(None, description="png (default), pdf or svg"),
+):
+    """Get LSmean(10mg/kg) plot as base64 encoded image (PNG unless chart_format asks for PDF or SVG)"""
     if not gene_symbol:
         raise HTTPException(status_code=400, detail="Gene symbol is required")
     
     try:
-        image_base64 = gene_api.create_lsmean_10mgkg_plot(gene_symbol)
-        return {"gene_symbol": gene_symbol, "image_base64": image_base64}
+        fmt = normalize_chart_format(chart_format)
+        style = {
+            'text_styles': parse_chemotox_text_styles(text_styles),
+            'bar_color': bar_color,
+            'chart_title_override': chart_title_override,
+        }
+        image_base64, media_type = gene_api.create_lsmean_10mgkg_plot(gene_symbol, style, fmt)
+        return {"gene_symbol": gene_symbol, "image_base64": image_base64, "format": fmt, "media_type": media_type}
     except HTTPException:
         raise
     except Exception as e:
@@ -998,8 +1001,14 @@ def apply_matplotlib_text_styles(
     text_styles: Dict[str, Dict[str, Any]],
     title_text: Optional[str] = None,
     title_loc: str = 'left',
+    title_weight: str = 'bold',
 ) -> None:
-    """Apply per-element font styling on a matplotlib axes object."""
+    """Apply per-element font styling on a matplotlib axes object.
+
+    The axis style applies to both axis titles (a chart without a y-axis title, like the Thematic GO bar
+    charts, is not affected). `title_loc` must be where the chart already draws its title, so it is not
+    drawn twice.
+    """
     title_s = text_styles.get('title', {})
     axis_s = text_styles.get('axis', {})
     ticks_s = text_styles.get('ticks', {})
@@ -1013,19 +1022,19 @@ def apply_matplotlib_text_styles(
             loc=title_loc,
             fontproperties=title_fp,
             color=title_color,
-            fontweight='bold',
+            fontweight=title_weight,
         )
     else:
         title = _get_axes_title(ax)
         title.set_fontproperties(title_fp)
         title.set_color(title_color)
-        title.set_fontweight('bold')
+        title.set_fontweight(title_weight)
 
     axis_fp = _mpl_font_props(axis_s, 12)
     axis_color = axis_s.get('font_color', '#000000')
-    xlabel = ax.xaxis.label
-    xlabel.set_fontproperties(axis_fp)
-    xlabel.set_color(axis_color)
+    for axis_label in (ax.xaxis.label, ax.yaxis.label):
+        axis_label.set_fontproperties(axis_fp)
+        axis_label.set_color(axis_color)
 
     tick_fp = _mpl_font_props(ticks_s, 11)
     tick_color = ticks_s.get('font_color', '#000000')
@@ -1055,7 +1064,7 @@ def figure_to_base64(fmt: str = 'png') -> Tuple[str, str]:
     plt.savefig(img_buffer, **save_kwargs)
     img_buffer.seek(0)
     encoded = base64.b64encode(img_buffer.getvalue()).decode()
-    media_type = 'application/pdf' if fmt == 'pdf' else f'image/{fmt}'
+    media_type = {'pdf': 'application/pdf', 'svg': 'image/svg+xml'}.get(fmt, f'image/{fmt}')
     return encoded, media_type
 
 
@@ -1070,6 +1079,107 @@ def apply_chart_text_style(ax, font_size: int, font_color: str) -> None:
             'ticks': {'font_size': max(8, font_size - 1), 'font_color': font_color, 'font_family': 'DejaVu Sans'},
         },
     )
+
+
+# ChemoTox Explore bar charts (GET /api/gene/symbol/show*). Their default look is the one they always had:
+# DejaVu Sans, black, title 12 pt (normal weight, centred), axis titles and tick labels 10 pt.
+CHEMOTOX_TEXT_SIZES = (('title', 12), ('axis', 10), ('ticks', 10))
+CHEMOTOX_TITLE_MAX_LENGTH = 200
+
+
+def chemotox_hex_color(value: Any, default: str) -> str:
+    """`value` if it is a '#RRGGBB' colour, else `default`."""
+    color = value.strip() if isinstance(value, str) else ''
+    return color if re.fullmatch(r'#[0-9A-Fa-f]{6}', color) else default
+
+
+def _chemotox_font_size(value: Any, default: int) -> int:
+    """A font size clamped to 8–24 pt; `default` when `value` is not a finite number."""
+    if isinstance(value, bool):
+        return default
+    try:
+        size = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not np.isfinite(size):
+        return default
+    return max(8, min(24, int(round(size))))
+
+
+def parse_chemotox_text_styles(text_styles: Optional[str]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """
+    Text styles of a ChemoTox chart, from JSON {"title" | "axis" | "ticks": {font_family, font_size, font_color}}.
+
+    None when none were sent: the chart then keeps its default look. Anything missing or invalid (bad JSON, an
+    unknown font, a size that is not a number, a colour that is not #RRGGBB) falls back to that look, and sizes
+    are clamped to 8–24 pt. (parse_chart_style_options would fall back to the Thematic GO sizes instead.)
+    """
+    if text_styles is None or not text_styles.strip():
+        return None
+    try:
+        raw = json.loads(text_styles)
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply
+        raw = None
+    if not isinstance(raw, dict):
+        raw = {}
+    parsed: Dict[str, Dict[str, Any]] = {}
+    for target, default_size in CHEMOTOX_TEXT_SIZES:
+        entry = raw.get(target)
+        if not isinstance(entry, dict):
+            entry = {}
+        family = entry.get('font_family')
+        parsed[target] = {
+            'font_family': resolve_matplotlib_font(family if isinstance(family, str) else None),
+            'font_size': _chemotox_font_size(entry.get('font_size'), default_size),
+            'font_color': chemotox_hex_color(entry.get('font_color'), '#000000'),
+        }
+    return parsed
+
+
+def chemotox_chart_title(override: Any, default_title: str) -> str:
+    """
+    The title to draw: the custom one (made a single line of at most 200 characters) or else the default.
+    Dollar signs are escaped, so matplotlib draws them instead of reading the title as math.
+    """
+    custom = ''
+    if isinstance(override, str):
+        custom = re.sub(r'[\x00-\x1f\x7f]', ' ', override).strip()[:CHEMOTOX_TITLE_MAX_LENGTH].rstrip()
+    return (custom or default_title).replace('$', r'\$')
+
+
+def render_organ_bar_chart(
+    organs: List[str],
+    values: List[float],
+    colors: Any,
+    title: str,
+    ylabel: str,
+    text_styles: Optional[Dict[str, Dict[str, Any]]] = None,
+    fmt: str = 'png',
+) -> Tuple[str, str]:
+    """
+    Draw a ChemoTox bar chart (one bar per organ); returns (base64, media type).
+
+    Without `text_styles` the chart keeps its default look. With them, the title (still centred, in normal
+    weight), both axis titles and the tick labels take those fonts. `fmt`: png (300 dpi, the default), pdf
+    (TrueType fonts embedded, as journals ask) or svg (text as paths). The figure is always closed.
+    """
+    with plt.rc_context({'pdf.fonttype': 42, 'ps.fonttype': 42}):
+        fig, ax = plt.subplots(figsize=(10, 6))
+        try:
+            ax.bar(organs, values, color=colors)
+            ax.set_title(title)
+            ax.set_xlabel('Organ')
+            ax.set_ylabel(ylabel)
+            ax.tick_params(axis='x', rotation=45)
+            ax.grid(True, axis='y')
+            if text_styles is not None:
+                apply_matplotlib_text_styles(
+                    ax, text_styles, title_text=title, title_loc='center', title_weight='normal'
+                )
+            fig.tight_layout()
+            return figure_to_base64(fmt)
+        finally:
+            plt.close(fig)
 
 
 # Gene Ontology Analysis Class

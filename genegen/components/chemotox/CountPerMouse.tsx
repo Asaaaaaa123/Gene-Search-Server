@@ -1,9 +1,12 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
 import { Chart, ExportMenu, useChartExport } from '@/components/ivcca/Chart';
-import { INK, SERIES } from '@/components/ivcca/theme';
 import { Segmented } from '@/components/ivcca/ui';
+import { COUNT_PER_MOUSE_SPEC, countPerMouseDefaultTitle, countPerMouseTitle } from './chartSpecs';
 
 export interface MouseCount {
   group: string; // 'control' (not treated) or '10mg' (oxaliplatin 10 mg/kg)
@@ -22,9 +25,10 @@ export interface OrganRow {
   mouse_counts?: MouseCount[] | null;
 }
 
+// Each group's colour is a colour role of COUNT_PER_MOUSE_SPEC (same key).
 const GROUPS = [
-  { key: 'control', label: 'Control', color: SERIES[0] },
-  { key: '10mg', label: '10 mg/kg', color: SERIES[1] },
+  { key: 'control', label: 'Control' },
+  { key: '10mg', label: '10 mg/kg' },
 ];
 
 const mouseNumber = (mouse: string) => Number(mouse.replace(/^m/i, '')) || 0;
@@ -58,17 +62,23 @@ export function CountPerMousePanel({ results }: { results: OrganRow[] }) {
   const row = results.find((r) => r.organ === organ);
   const gene = row?.gene_symbol ?? results[0]?.gene_symbol ?? '';
   const { onInitialized, exportAs } = useChartExport(`${gene}_${organ}_count_per_mouse`);
+  const { format, applied, setFormat, reset } = useChartFormat(COUNT_PER_MOUSE_SPEC);
+  const drawer = useChartFormatDrawer(COUNT_PER_MOUSE_SPEC.id);
+  const save = useExportAction(exportAs);
+  // The colours as strings: a change of fonts or title then keeps the traces (and the zoom).
+  const controlColor = applied.colors.control;
+  const treatedColor = applied.colors['10mg'];
 
-  const groups = useMemo(
-    () =>
-      GROUPS.map((g) => ({
-        ...g,
-        points: (row?.mouse_counts ?? [])
-          .filter((c) => c.group === g.key)
-          .sort((a, b) => mouseNumber(a.mouse) - mouseNumber(b.mouse)),
-      })),
-    [row],
-  );
+  const groups = useMemo(() => {
+    const colors: Record<string, string> = { control: controlColor, '10mg': treatedColor };
+    return GROUPS.map((g) => ({
+      ...g,
+      color: colors[g.key],
+      points: (row?.mouse_counts ?? [])
+        .filter((c) => c.group === g.key)
+        .sort((a, b) => mouseNumber(a.mouse) - mouseNumber(b.mouse)),
+    }));
+  }, [row, controlColor, treatedColor]);
   const mice = useMemo(
     () =>
       Array.from(new Set(groups.flatMap((g) => g.points.map((p) => p.mouse)))).sort(
@@ -99,27 +109,33 @@ export function CountPerMousePanel({ results }: { results: OrganRow[] }) {
     [groups],
   );
 
+  // Title: gene · organ (or the custom title), then the statistics. Its fonts, and those of the axis title and
+  // the group and count labels, come from the chart format.
+  const defaultTitle = countPerMouseDefaultTitle(gene, organ);
+  const titleText = countPerMouseTitle(
+    applied,
+    gene,
+    organ,
+    `Fold change ${formatStat(row?.fold_change ?? '')}` +
+      ` · P-value ${formatStat(row?.p_value ?? '')} · FDR ${formatStat(row?.fdr_step_up ?? '')}`,
+  );
   const layout = useMemo(
     () => ({
       title: {
-        text:
-          `<b>${gene}</b> · ${organ}<br>` +
-          `<span style="font-size:11px;color:${INK.secondary}">Fold change ${formatStat(row?.fold_change ?? '')}` +
-          ` · P-value ${formatStat(row?.p_value ?? '')} · FDR ${formatStat(row?.fdr_step_up ?? '')}</span>`,
+        text: titleText,
         x: 0,
         xref: 'paper',
         xanchor: 'left',
         y: 0.97,
         yref: 'container',
         yanchor: 'top',
-        font: { size: 15 },
       },
       showlegend: false,
       margin: { l: 64, r: 16, t: 72, b: 48 },
-      xaxis: { type: 'category', showgrid: false, tickfont: { size: 13, color: INK.primary } },
+      xaxis: { type: 'category', showgrid: false },
       yaxis: { title: { text: 'Count' }, rangemode: 'tozero', tickformat: ',' },
     }),
-    [gene, organ, row],
+    [titleText],
   );
 
   if (available.length === 0) return null;
@@ -135,8 +151,23 @@ export function CountPerMousePanel({ results }: { results: OrganRow[] }) {
             shows the spread and the dashed line the mean.
           </p>
         </div>
-        <ExportMenu onExport={exportAs} />
+        <div className="flex shrink-0 items-center gap-2">
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} />
+          <ExportMenu onExport={exportAs} />
+        </div>
       </div>
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={COUNT_PER_MOUSE_SPEC.name}>
+        <ChartFormatPanel
+          spec={COUNT_PER_MOUSE_SPEC}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={defaultTitle}
+          onExport={save.run}
+          exporting={save.exporting}
+          error={save.error}
+        />
+      </ChartFormatDrawer>
 
       <div className="px-6 pt-4">
         <div className="max-w-full overflow-x-auto pb-1">
@@ -169,6 +200,7 @@ export function CountPerMousePanel({ results }: { results: OrganRow[] }) {
           height={420}
           onInitialized={onInitialized}
           className="w-full lg:max-w-2xl"
+          format={{ spec: COUNT_PER_MOUSE_SPEC, value: applied, defaultTitle }}
         />
 
         <table className="text-sm lg:mt-16">

@@ -1,3 +1,4 @@
+import { INK } from './theme';
 import type { MatrixData } from './types';
 
 export type Edge = { s: number; t: number; r: number };
@@ -122,6 +123,137 @@ export const NODE_PX = { '2d': [9, 52], '3d': [4, 22] } as const;
 export const EDGE_PX = { '2d': [0.6, 6], '3d': [1, 8] } as const;
 
 export const lerp = ([lo, hi]: readonly [number, number], t: number) => lo + (hi - lo) * t;
+
+/* ------------------------------------------------------------------ */
+/* 2D style and exported image                                         */
+/* ------------------------------------------------------------------ */
+
+/** Gene labels of the best connected genes are this many pixels larger than the base size. */
+export const LABEL_SIZE_RANGE = 5;
+
+/** Whole-pixel label size step (0 … LABEL_SIZE_RANGE) for a size position `t` (0 … 1, see sizeT). */
+export const labelSizeStep = (t: number) => Math.round(LABEL_SIZE_RANGE * t);
+
+export type NetworkStyle = {
+  /** CSS font stack of the gene labels. */
+  labelFont: string;
+  /** Label size (px) of the least connected genes. */
+  labelSize: number;
+  labelColor: string;
+  positiveEdge: string;
+  negativeEdge: string;
+};
+
+/**
+ * Cytoscape stylesheet of the 2D network. Nodes carry their label size step as `labelStep` data, so a new
+ * base size only needs a new stylesheet: a format change restyles the network in place
+ * (`cy.style().fromJson(...)`), whereas building it again would run the random layout again.
+ */
+export function networkStylesheet(style: NetworkStyle): Array<{ selector: string; style: Record<string, string | number> }> {
+  return [
+    {
+      selector: 'node',
+      style: {
+        'background-color': 'data(color)',
+        width: 'data(size)',
+        height: 'data(size)',
+        'border-width': 1.5,
+        'border-color': '#ffffff',
+        label: '',
+        // base size + 0 … 5 px by the number of correlated genes
+        'font-size': `mapData(labelStep, 0, ${LABEL_SIZE_RANGE}, ${style.labelSize}, ${style.labelSize + LABEL_SIZE_RANGE})`,
+        'font-family': style.labelFont,
+        color: style.labelColor,
+        'text-valign': 'top',
+        'text-margin-y': -3,
+        'text-background-color': '#ffffff',
+        'text-background-opacity': 0.8,
+        'text-background-padding': '1px',
+        'z-index': 200,
+      },
+    },
+    { selector: 'node.hub', style: { label: 'data(label)' } },
+    {
+      selector: 'edge',
+      style: {
+        width: 'data(width)',
+        'line-color': style.positiveEdge,
+        opacity: 'data(opacity)',
+        'z-index': 'data(z)',
+        'curve-style': 'haystack',
+      },
+    },
+    { selector: 'edge[sign = "neg"]', style: { 'line-color': style.negativeEdge } },
+    { selector: '.faded', style: { opacity: 0.08 } },
+    { selector: 'node.focus', style: { label: 'data(label)', 'border-color': INK.primary, 'border-width': 2.5, 'z-index': 10 } },
+    { selector: 'node.neighbour', style: { label: 'data(label)' } },
+  ];
+}
+
+/** An in-chart title drawn above a picture, as Plotly draws the other charts' in-chart titles. */
+export type ImageTitle = {
+  text: string;
+  /** CSS font stack. */
+  font: string;
+  /** Font size (CSS px). */
+  size: number;
+  color: string;
+  /** Height of the title band (CSS px), see titleBandHeight(). */
+  band: number;
+};
+
+/** Distance (CSS px) of the title from the left edge: the card's padding, so it lines up with the card title. */
+export const TITLE_INSET_PX = 16;
+/** Distance (CSS px) of the title from the top of its band (Plotly's title padding). */
+export const TITLE_TOP_PX = 8;
+
+/**
+ * Draws `image` below a title band on a white canvas: the title is bold and left-aligned. `scale` is the
+ * number of image pixels per CSS pixel (3 for `cy.png({ scale: 3 })`). A title wider than the picture
+ * widens the canvas, and the picture is then centred under it.
+ */
+export function drawTitledImage(
+  image: CanvasImageSource & { width: number; height: number },
+  title: ImageTitle,
+  scale: number,
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('This browser cannot draw the network image.');
+  const font = `bold ${title.size * scale}px ${title.font}`;
+  context.font = font;
+  const textWidth = context.measureText(title.text).width;
+  const top = Math.round(title.band * scale);
+  canvas.width = Math.max(image.width, Math.ceil(textWidth + 2 * TITLE_INSET_PX * scale));
+  canvas.height = image.height + top;
+  // Resizing the canvas reset its drawing state, so the font is set again.
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.font = font;
+  context.fillStyle = title.color;
+  context.textAlign = 'left';
+  context.textBaseline = 'top';
+  context.fillText(title.text, TITLE_INSET_PX * scale, TITLE_TOP_PX * scale);
+  context.drawImage(image, Math.round((canvas.width - image.width) / 2), top);
+  return canvas;
+}
+
+/** Decodes an image blob (e.g. the PNG of `cy.png`) so it can be drawn on a canvas. */
+export function loadImage(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(image);
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('The network image could not be read.'));
+    };
+    image.src = url;
+  });
+}
 
 /* ------------------------------------------------------------------ */
 /* 3D camera animation                                                 */

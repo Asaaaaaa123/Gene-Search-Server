@@ -2,9 +2,14 @@
 
 import { useMemo } from 'react';
 import { Grid3x3 } from 'lucide-react';
-import { Chart, ExportMenu, useChartExport } from '../Chart';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import type { ChartFormatSpec } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
+import { Chart, ExportMenu, revisionKey, useChartExport } from '../Chart';
+import { ivccaTitleKey, useIvccaTitleScope } from '../chartTitleScope';
 import { histogram, summarize, thresholdCounts, topPairs, upperTriangle } from '../matrix';
-import type { Pair } from '../matrix';
+import type { DistributionSummary, Pair } from '../matrix';
 import { GeneCombobox } from '../pickers';
 import { useIvcca, useToolState } from '../store';
 import { INK, SERIES, fmt } from '../theme';
@@ -24,10 +29,159 @@ type DistState = {
 const INITIAL: DistState = { values: 'signed', bins: 60, yScale: 'linear', sign: 'both', limit: 200, gene: null };
 const THRESHOLDS = [0.3, 0.5, 0.7, 0.8, 0.9, 0.95];
 
+export const DISTRIBUTION_SPEC: ChartFormatSpec = {
+  id: 'ivcca.distribution',
+  name: 'Correlation distribution',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'labels'],
+  targetLabels: { labels: 'Mean / median labels' },
+  text: { labels: { fontSize: 11 } },
+  title: 'optional',
+  colors: [{ key: 'bars', label: 'Bars', default: SERIES[0] }],
+};
+
+/** At the default label size (11 px) the median label sits 16 px above the mean label, in a 44 px top margin. */
+const MARKER_LABEL_SIZE = 11;
+const MARKER_LABEL_ROW = 16;
+const MARKER_MARGIN_TOP = 44;
+
+/**
+ * Where the mean / median labels go for a label font size: the median label is lifted by `offset`, which
+ * grows with the font so the two labels never overlap, and the top margin grows with them (never below 44).
+ */
+export function markerLabelLayout(fontSize: number): { offset: number; marginTop: number } {
+  const offset = Math.round((fontSize * MARKER_LABEL_ROW) / MARKER_LABEL_SIZE);
+  // Two label rows (about 1.2 em of text each, plus padding) and the space above them.
+  const marginTop = Math.max(MARKER_MARGIN_TOP, offset + Math.round(fontSize * 1.2) + 15);
+  return { offset, marginTop };
+}
+
+/**
+ * The histogram card. Its format, Format drawer and exports live here, so editing the format re-renders only
+ * this card, not the tool with its table of up to 1,000 gene pairs.
+ */
+function DistributionChart({
+  hist,
+  stats,
+  abs,
+  yScale,
+  subtitle,
+}: {
+  hist: ReturnType<typeof histogram>;
+  stats: DistributionSummary;
+  abs: boolean;
+  yScale: DistState['yScale'];
+  subtitle: string;
+}) {
+  const { onInitialized, exportAs } = useChartExport('ivcca_correlation_distribution');
+  const { format, applied, setFormat, reset } = useChartFormat(DISTRIBUTION_SPEC);
+  const drawer = useChartFormatDrawer(DISTRIBUTION_SPEC.id);
+  const saving = useExportAction(exportAs);
+  const barColor = applied.colors.bars;
+  const labelSize = applied.text.labels.fontSize;
+  const chartTitle = `Distribution of ${abs ? '|r|' : 'r'}`;
+  // A custom title stays with the dataset and analysis scope it was written for.
+  const titleKey = ivccaTitleKey(useIvccaTitleScope(), chartTitle);
+  const maxCount = Math.max(...hist.counts);
+
+  const data = useMemo(
+    () => [
+      {
+        type: 'bar',
+        x: hist.centers,
+        y: hist.counts,
+        width: hist.width * 0.86,
+        marker: { color: barColor },
+        hovertemplate: `${abs ? '|r|' : 'r'} %{x:.3f}<br>%{y:,} pairs<extra></extra>`,
+        name: 'Gene pairs',
+      },
+    ],
+    [hist, abs, barColor],
+  );
+
+  const layout = useMemo(() => {
+    const lo = abs ? 0 : -1;
+    const rows = markerLabelLayout(labelSize);
+    // Labels sit on the side with more room, staggered vertically so they never collide.
+    // Their font is the chart format's "Mean / median labels" style.
+    const marker = (x: number, label: string, row: number) => {
+      const labelLeft = (x - lo) / (1 - lo) > 0.6;
+      return {
+        shape: {
+          type: 'line', xref: 'x', yref: 'paper', x0: x, x1: x, y0: 0, y1: 1,
+          line: { color: INK.primary, width: 1.5 },
+        },
+        annotation: {
+          x, y: 1, xref: 'x', yref: 'paper', yanchor: 'bottom', xanchor: labelLeft ? 'right' : 'left',
+          yshift: row * rows.offset, text: `${label} ${fmt.r(x)}`, showarrow: false,
+          xshift: labelLeft ? 3 : -3,
+        },
+      };
+    };
+    const m1 = marker(stats.mean, 'Mean', 0);
+    const m2 = marker(stats.median, 'Median', 1);
+    return {
+      // The zoom belongs to the histogram (values, bins) and its count axis: a new bar colour keeps it.
+      margin: { l: 64, r: 16, t: rows.marginTop, b: 52 },
+      bargap: 0,
+      xaxis: {
+        title: { text: abs ? 'Absolute correlation |r|' : 'Correlation coefficient r' },
+        range: abs ? [0, 1] : [-1, 1],
+        showgrid: false,
+        zeroline: false,
+      },
+      yaxis: {
+        title: { text: 'Gene pairs' },
+        type: yScale,
+        rangemode: 'tozero',
+        range: yScale === 'linear' ? [0, maxCount * 1.08] : undefined,
+      },
+      shapes: [m1.shape, m2.shape],
+      annotations: [m1.annotation, m2.annotation],
+      showlegend: false,
+    };
+  }, [hist, abs, stats, yScale, maxCount, labelSize]);
+
+  return (
+    <Card
+      title={chartTitle}
+      subtitle={subtitle}
+      actions={
+        <>
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} chartName={chartTitle} />
+          <ExportMenu onExport={exportAs} />
+        </>
+      }
+    >
+      <Chart
+        data={data}
+        layout={layout}
+        height={400}
+        onInitialized={onInitialized}
+        format={{ spec: DISTRIBUTION_SPEC, value: applied, defaultTitle: chartTitle, titleKey }}
+      />
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={DISTRIBUTION_SPEC.name}>
+        <ChartFormatPanel
+          spec={DISTRIBUTION_SPEC}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={chartTitle}
+          titleKey={titleKey}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+          notice={saving.notice}
+        />
+      </ChartFormatDrawer>
+    </Card>
+  );
+}
+
 function Distribution({ matrix }: { matrix: MatrixData }) {
   const { setToolState, setActiveTool } = useIvcca();
   const [state, update] = useToolState<DistState>('distribution', INITIAL);
-  const { onInitialized, exportAs } = useChartExport('ivcca_correlation_distribution');
+  useChartFormat(DISTRIBUTION_SPEC); // TEMP repro: the tool follows the format store (W2 shape)
   const abs = state.values === 'abs';
 
   const signed = useMemo(() => upperTriangle(matrix), [matrix]);
@@ -41,62 +195,6 @@ function Distribution({ matrix }: { matrix: MatrixData }) {
   );
 
   const total = signed.length;
-  const maxCount = Math.max(...hist.counts);
-
-  const data = useMemo(
-    () => [
-      {
-        type: 'bar',
-        x: hist.centers,
-        y: hist.counts,
-        width: hist.width * 0.86,
-        marker: { color: SERIES[0] },
-        hovertemplate: `${abs ? '|r|' : 'r'} %{x:.3f}<br>%{y:,} pairs<extra></extra>`,
-        name: 'Gene pairs',
-      },
-    ],
-    [hist, abs],
-  );
-
-  const layout = useMemo(() => {
-    const lo = abs ? 0 : -1;
-    // Labels sit on the side with more room, staggered vertically so they never collide.
-    const marker = (x: number, label: string, row: number) => {
-      const labelLeft = (x - lo) / (1 - lo) > 0.6;
-      return {
-        shape: {
-          type: 'line', xref: 'x', yref: 'paper', x0: x, x1: x, y0: 0, y1: 1,
-          line: { color: INK.primary, width: 1.5 },
-        },
-        annotation: {
-          x, y: 1, xref: 'x', yref: 'paper', yanchor: 'bottom', xanchor: labelLeft ? 'right' : 'left',
-          yshift: row * 16, text: `${label} ${fmt.r(x)}`, showarrow: false, font: { size: 11, color: INK.secondary },
-          xshift: labelLeft ? 3 : -3,
-        },
-      };
-    };
-    const m1 = marker(stats.mean, 'Mean', 0);
-    const m2 = marker(stats.median, 'Median', 1);
-    return {
-      margin: { l: 64, r: 16, t: 44, b: 52 },
-      bargap: 0,
-      xaxis: {
-        title: { text: abs ? 'Absolute correlation |r|' : 'Correlation coefficient r' },
-        range: abs ? [0, 1] : [-1, 1],
-        showgrid: false,
-        zeroline: false,
-      },
-      yaxis: {
-        title: { text: 'Gene pairs' },
-        type: state.yScale,
-        rangemode: 'tozero',
-        range: state.yScale === 'linear' ? [0, maxCount * 1.08] : undefined,
-      },
-      shapes: [m1.shape, m2.shape],
-      annotations: [m1.annotation, m2.annotation],
-      showlegend: false,
-    };
-  }, [abs, stats, state.yScale, maxCount]);
 
   const openInHeatmap = (p: Pair) => {
     setToolState('heatmap', (prev: unknown) => ({
@@ -145,13 +243,13 @@ function Distribution({ matrix }: { matrix: MatrixData }) {
       </ControlBar>
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
-        <Card
-          title={`Distribution of ${abs ? '|r|' : 'r'}`}
+        <DistributionChart
+          hist={hist}
+          stats={stats}
+          abs={abs}
+          yScale={state.yScale}
           subtitle={`${state.bins} bins · ${total.toLocaleString()} pairs`}
-          actions={<ExportMenu onExport={exportAs} />}
-        >
-          <Chart data={data} layout={layout} height={400} onInitialized={onInitialized} />
-        </Card>
+        />
 
         <div className="flex flex-col gap-4">
           <div className="grid grid-cols-2 gap-3">

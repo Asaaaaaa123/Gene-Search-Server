@@ -2,6 +2,10 @@
 
 import { useMemo, useState } from 'react';
 import { Download, FolderPlus, Play } from 'lucide-react';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { titleBandHeight, type ChartFormatSpec } from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
 import { Chart, ExportMenu, useChartExport } from '../Chart';
 import { ivccaApi } from '../api';
 import type { PcaResponse, TsneResponse } from '../api';
@@ -56,10 +60,83 @@ const INITIAL: Record<Kind, EmbeddingState> = {
 const AXIS: Record<Kind, string> = { pca: 'PC', tsne: 't-SNE ' };
 
 /* ------------------------------------------------------------------ */
+/* Chart formats                                                       */
+/* ------------------------------------------------------------------ */
+
+/** PCA / t-SNE scatter: one format for the 2D and the 3D view. Clusters keep their own colours. */
+function scatterSpec(id: string, name: string): ChartFormatSpec {
+  return {
+    id,
+    name,
+    fonts: 'browser',
+    targets: ['title', 'axis', 'ticks', 'legend', 'labels'],
+    targetLabels: { labels: 'Highlighted gene' },
+    text: { labels: { fontSize: 13, fontColor: INK.primary } },
+    title: 'optional',
+    colors: [{ key: 'points', label: 'Points (no clusters)', default: SERIES[0] }],
+  };
+}
+
+export const SCATTER_SPECS: Record<Kind, ChartFormatSpec> = {
+  pca: scatterSpec('ivcca.pca.scatter', 'PCA scatter plot'),
+  tsne: scatterSpec('ivcca.tsne.scatter', 't-SNE scatter plot'),
+};
+
+export const SCREE_SPEC: ChartFormatSpec = {
+  id: 'ivcca.pca.scree',
+  name: 'Scree plot',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'legend'],
+  title: 'optional',
+  colors: [
+    { key: 'bars', label: 'Bars', default: SERIES[0] },
+    { key: 'cumulative', label: 'Cumulative line', default: SERIES[1] },
+  ],
+};
+
+const SCREE_HEIGHT = 300;
+
+/**
+ * Left margin of a 3D chart with an in-chart title: with the card's padding, the title lines up with the
+ * card's title (and is not flush with the edge of an exported image).
+ */
+const TITLE_INSET_3D = 8;
+
+/** Gap (px) between the in-chart title band and a legend above the plot. */
+const LEGEND_GAP = 4;
+
+/**
+ * Horizontal legend above the plot area. Plotly makes room for it by enlarging the top margin only as far
+ * as it needs, which the in-chart title band already provides, so the legend would sit over the title. With
+ * a title, it is therefore placed just below the title band (chart coordinates); Plotly still keeps the
+ * plot area below it.
+ */
+function legendAbovePlot(height: number, band: number): Record<string, unknown> {
+  if (band <= 0) return { orientation: 'h', x: 0, y: 1.02, yanchor: 'bottom' };
+  return { orientation: 'h', x: 0, yref: 'container', y: 1 - (band + LEGEND_GAP) / (height + band), yanchor: 'top' };
+}
+
+/**
+ * Plotly `uirevision` for what a chart shows (`key` is a memoized object of its inputs): the zoom and the
+ * 3D camera are kept while only the format changes, colours included, and reset when the data changes.
+ */
+const uiRevisions = new WeakMap<object, number>();
+let lastUiRevision = 0;
+function uiRevision(key: object): number {
+  let revision = uiRevisions.get(key);
+  if (revision === undefined) {
+    lastUiRevision += 1;
+    revision = lastUiRevision;
+    uiRevisions.set(key, revision);
+  }
+  return revision;
+}
+
+/* ------------------------------------------------------------------ */
 /* Scatter                                                             */
 /* ------------------------------------------------------------------ */
 
-function EmbeddingScatter({
+export function EmbeddingScatter({
   kind,
   matrix,
   result,
@@ -72,8 +149,15 @@ function EmbeddingScatter({
   highlight: number | null;
   height: number;
 }) {
+  const spec = SCATTER_SPECS[kind];
+  const { format, applied, setFormat, reset } = useChartFormat(spec);
+  const drawer = useChartFormatDrawer(spec.id);
   const { onInitialized, exportAs } = useChartExport(`ivcca_${kind}_${result.dims}d`);
+  const saving = useExportAction(exportAs);
   const is3d = result.dims === 3 && result.scores[0]?.length >= 3;
+  const title = `${kind === 'pca' ? 'PCA' : 't-SNE'} ${is3d ? '3D' : '2D'} · ${result.scores.length.toLocaleString()} genes`;
+  const pointColor = applied.colors.points;
+  const band = titleBandHeight(spec, applied);
   const axisLabel = (i: number) =>
     kind === 'pca' && result.explained ? `PC${i + 1} (${fmt.pct(result.explained[i])})` : `${AXIS[kind]}${i + 1}`;
 
@@ -90,7 +174,7 @@ function EmbeddingScatter({
     const markerSize = is3d ? Math.max(2.5, Math.min(5, 400 / result.scores.length + 2)) : Math.max(5, Math.min(9, 900 / result.scores.length + 4));
     const out: Array<Record<string, unknown>> = ids.map((c, idx) => {
       const pts = groups.get(c)!;
-      const color = c === 0 ? SERIES[0] : clusterColor(c);
+      const color = c === 0 ? pointColor : clusterColor(c);
       const symbols = is3d ? SYMBOLS_3D : SYMBOLS_2D;
       return {
         type: is3d ? 'scatter3d' : 'scattergl',
@@ -136,20 +220,23 @@ function EmbeddingScatter({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result, matrix, highlight, is3d]);
+  }, [result, matrix, highlight, is3d, pointColor]);
+
+  // What the chart shows: the zoom and the 3D camera reset when it changes, not when the format does.
+  const shown = useMemo(() => ({ result, matrix, highlight, is3d }), [result, matrix, highlight, is3d]);
 
   const layout = useMemo(() => {
+    // axis title and tick fonts come from the chart format (in 2D and 3D alike)
     const axis3 = (i: number) => ({
-      title: { text: axisLabel(i), font: { size: 12, color: INK.secondary } },
+      title: { text: axisLabel(i) },
       gridcolor: INK.grid,
       zerolinecolor: INK.axis,
       backgroundcolor: '#ffffff',
       showbackground: true,
-      tickfont: { size: 10, color: INK.muted },
     });
     return is3d
       ? {
-          margin: { l: 0, r: 0, t: 0, b: 0 },
+          margin: { l: band > 0 ? TITLE_INSET_3D : 0, r: 0, t: 0, b: 0 },
           scene: {
             xaxis: axis3(0),
             yaxis: axis3(1),
@@ -159,66 +246,133 @@ function EmbeddingScatter({
           },
           legend: { x: 0, y: 1, bgcolor: 'rgba(255,255,255,0.85)' },
           showlegend: traces.length > 1,
+          uirevision: uiRevision(shown),
         }
       : {
           margin: { l: 64, r: 16, t: 16, b: 52 },
           xaxis: { title: { text: axisLabel(0) }, zeroline: false },
           yaxis: { title: { text: axisLabel(1) }, zeroline: false },
-          legend: { orientation: 'h', x: 0, y: 1.02, yanchor: 'bottom' },
+          legend: legendAbovePlot(height, band),
           showlegend: traces.length > 1,
           hovermode: 'closest',
           hoverdistance: 12,
+          uirevision: uiRevision(shown),
         };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [is3d, traces.length, result]);
+  }, [is3d, traces.length, result, height, band, shown]);
 
   return (
     <Card
-      title={`${kind === 'pca' ? 'PCA' : 't-SNE'} ${is3d ? '3D' : '2D'} · ${result.scores.length.toLocaleString()} genes`}
+      title={title}
       subtitle={is3d ? 'Drag to rotate · scroll to zoom · click legend entries to isolate clusters' : 'Drag to zoom · double-click to reset · click legend entries to toggle clusters'}
-      actions={<ExportMenu onExport={exportAs} />}
+      actions={
+        <>
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} />
+          <ExportMenu onExport={exportAs} />
+        </>
+      }
       bodyClassName="p-2"
     >
-      <Chart data={traces} layout={layout} height={height} onInitialized={onInitialized} />
+      <Chart
+        data={traces}
+        layout={layout}
+        height={height}
+        onInitialized={onInitialized}
+        format={{ spec, value: applied, defaultTitle: title }}
+      />
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={spec.name}>
+        <ChartFormatPanel
+          spec={spec}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={title}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+        />
+      </ChartFormatDrawer>
     </Card>
   );
 }
 
-function ScreePlot({ explained, cumulative }: { explained: number[]; cumulative: number[] }) {
+export function ScreePlot({ explained, cumulative }: { explained: number[]; cumulative: number[] }) {
+  const { format, applied, setFormat, reset } = useChartFormat(SCREE_SPEC);
+  const drawer = useChartFormatDrawer(SCREE_SPEC.id);
   const { onInitialized, exportAs } = useChartExport('ivcca_pca_scree');
+  const saving = useExportAction(exportAs);
+  const title = 'Scree plot';
   const count = Math.min(25, explained.length);
-  const x = Array.from({ length: count }, (_, i) => i + 1);
-  const data = [
-    {
-      type: 'bar',
-      name: 'Per component',
-      x,
-      y: explained.slice(0, count).map((v) => v * 100),
-      marker: { color: SERIES[0] },
-      width: 0.7,
-      hovertemplate: 'PC%{x}: %{y:.1f}%<extra></extra>',
-    },
-    {
-      type: 'scatter',
-      mode: 'lines+markers',
-      name: 'Cumulative',
-      x,
-      y: cumulative.slice(0, count).map((v) => v * 100),
-      line: { color: SERIES[1], width: 2 },
-      marker: { color: SERIES[1], size: 7, line: { color: '#ffffff', width: 1.5 } },
-      hovertemplate: 'PC1–%{x}: %{y:.1f}%<extra></extra>',
-    },
-  ];
-  const layout = {
-    margin: { l: 52, r: 12, t: 12, b: 44 },
-    bargap: 0.25,
-    xaxis: { title: { text: 'Principal component' }, dtick: count > 12 ? 2 : 1, showgrid: false },
-    yaxis: { title: { text: 'Variance explained (%)' }, range: [0, 100] },
-    legend: { orientation: 'h', x: 0, y: 1.02, yanchor: 'bottom' },
-  };
+  const { bars: barColor, cumulative: lineColor } = applied.colors;
+  const band = titleBandHeight(SCREE_SPEC, applied);
+  const data = useMemo(() => {
+    const x = Array.from({ length: count }, (_, i) => i + 1);
+    return [
+      {
+        type: 'bar',
+        name: 'Per component',
+        x,
+        y: explained.slice(0, count).map((v) => v * 100),
+        marker: { color: barColor },
+        width: 0.7,
+        hovertemplate: 'PC%{x}: %{y:.1f}%<extra></extra>',
+      },
+      {
+        type: 'scatter',
+        mode: 'lines+markers',
+        name: 'Cumulative',
+        x,
+        y: cumulative.slice(0, count).map((v) => v * 100),
+        line: { color: lineColor, width: 2 },
+        marker: { color: lineColor, size: 7, line: { color: '#ffffff', width: 1.5 } },
+        hovertemplate: 'PC1–%{x}: %{y:.1f}%<extra></extra>',
+      },
+    ];
+  }, [explained, cumulative, count, barColor, lineColor]);
+  // the zoom is kept while only the format changes
+  const shown = useMemo(() => ({ explained, cumulative }), [explained, cumulative]);
+  const layout = useMemo(
+    () => ({
+      margin: { l: 52, r: 12, t: 12, b: 44 },
+      bargap: 0.25,
+      xaxis: { title: { text: 'Principal component' }, dtick: count > 12 ? 2 : 1, showgrid: false },
+      yaxis: { title: { text: 'Variance explained (%)' }, range: [0, 100] },
+      legend: legendAbovePlot(SCREE_HEIGHT, band),
+      uirevision: uiRevision(shown),
+    }),
+    [count, band, shown],
+  );
   return (
-    <Card title="Scree plot" subtitle={`First ${count} components`} actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
-      <Chart data={data} layout={layout} height={300} onInitialized={onInitialized} />
+    <Card
+      title={title}
+      subtitle={`First ${count} components`}
+      actions={
+        <>
+          <ChartFormatButton open={drawer.open} onClick={drawer.toggle} />
+          <ExportMenu onExport={exportAs} />
+        </>
+      }
+      bodyClassName="p-2"
+    >
+      <Chart
+        data={data}
+        layout={layout}
+        height={SCREE_HEIGHT}
+        onInitialized={onInitialized}
+        format={{ spec: SCREE_SPEC, value: applied, defaultTitle: title }}
+      />
+      <ChartFormatDrawer open={drawer.open} onClose={() => drawer.setOpen(false)} title={SCREE_SPEC.name}>
+        <ChartFormatPanel
+          spec={SCREE_SPEC}
+          format={format}
+          onChange={setFormat}
+          onReset={reset}
+          defaultTitle={title}
+          onExport={saving.run}
+          exporting={saving.exporting}
+          error={saving.error}
+        />
+      </ChartFormatDrawer>
     </Card>
   );
 }

@@ -1,9 +1,22 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { ArrowRight, Copy, Grid3x3, Layers, Play, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { ChartFormatButton, ChartFormatDrawer, useChartFormatDrawer } from '@/components/charts/ChartFormatDrawer';
+import { ChartFormatPanel } from '@/components/charts/ChartFormatPanel';
+import { exportSvgElement } from '@/components/charts/export';
+import {
+  cssFontFamily,
+  resolveTitle,
+  titleBandHeight,
+  type ChartExportFormat,
+  type ChartFormat,
+  type ChartFormatSpec,
+  type ColorRole,
+} from '@/components/charts/format';
+import { useChartFormat, useExportAction } from '@/components/charts/useChartFormat';
 import { Chart, ExportMenu, useChartExport } from '../Chart';
 import { ivccaApi } from '../api';
 import type { ComparePathwaysResponse, MultiPathwayResponse, MultiPathwayRow } from '../api';
@@ -39,6 +52,202 @@ import {
 import { RequireRootMatrix } from './common';
 
 const stripExt = (name: string) => name.replace(/\.txt$/i, '');
+
+/* ------------------------------------------------------------------ */
+/* Chart formats (see components/charts): one spec per chart          */
+/* ------------------------------------------------------------------ */
+
+const HEATMAP_PALETTE: NonNullable<ChartFormatSpec['palette']> = {
+  label: 'Colour scale',
+  options: (['blue-red', 'purple-green'] as const).map((value) => ({ value, label: PALETTES[value].label })),
+  default: 'blue-red',
+};
+
+/** The block heatmaps' text: gene labels 10 px and the colour bar at Plotly's 12 px, both in ink. */
+const HEATMAP_TEXT: ChartFormatSpec['text'] = {
+  ticks: { fontSize: 10, fontColor: INK.primary },
+  legend: { fontSize: 12, fontColor: INK.primary },
+};
+
+/** Horizontal bar charts: numbers on the x axis, gene labels (11 px, ink) on the y axis. */
+const BAR_CHART_TEXT: Pick<ChartFormatSpec, 'targets' | 'targetLabels' | 'text' | 'tickTargets'> = {
+  targets: ['title', 'axis', 'ticks', 'labels'],
+  targetLabels: { labels: 'Gene labels' },
+  text: { labels: { fontSize: 11, fontColor: INK.primary } },
+  tickTargets: { yaxis: 'labels' },
+};
+
+const SIGNED_COLORS: ColorRole[] = [
+  { key: 'positive', label: 'Positive r', default: SERIES[7] },
+  { key: 'negative', label: 'Negative r', default: SERIES[0] },
+];
+
+/** Single pathway: the pathway matrix (#15). */
+export const PATHWAY_HEATMAP_SPEC: ChartFormatSpec = {
+  id: 'ivcca.pathway.heatmap',
+  name: 'Pathway matrix',
+  fonts: 'browser',
+  targets: ['title', 'ticks', 'legend'],
+  targetLabels: { ticks: 'Gene labels', legend: 'Colour bar' },
+  text: HEATMAP_TEXT,
+  title: 'optional',
+  palette: HEATMAP_PALETTE,
+};
+
+/** Pathway ↔ pathway: cross-correlation heatmap, its axes titled with the two set names (#16). */
+export const CROSS_HEATMAP_SPEC: ChartFormatSpec = {
+  id: 'ivcca.compare.cross-heatmap',
+  name: 'Cross-correlation',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'legend'],
+  targetLabels: { ticks: 'Gene labels', legend: 'Colour bar' },
+  text: HEATMAP_TEXT,
+  title: 'optional',
+  palette: HEATMAP_PALETTE,
+};
+
+/** Single pathway: genes by connectivity within the pathway (#17). */
+export const CONNECTIVITY_SPEC: ChartFormatSpec = {
+  id: 'ivcca.pathway.connectivity',
+  name: 'Genes by connectivity',
+  fonts: 'browser',
+  ...BAR_CHART_TEXT,
+  title: 'optional',
+  colors: [{ key: 'bar', label: 'Bars', default: SERIES[0] }],
+};
+
+/** Gene → genes: the strongest partners (#18). */
+export const PARTNERS_SPEC: ChartFormatSpec = {
+  id: 'ivcca.gene-genes.partners',
+  name: 'Strongest partners',
+  fonts: 'browser',
+  ...BAR_CHART_TEXT,
+  title: 'optional',
+  colors: SIGNED_COLORS,
+};
+
+/** Gene → genes: distribution of r (#19). */
+export const R_DISTRIBUTION_SPEC: ChartFormatSpec = {
+  id: 'ivcca.gene-genes.histogram',
+  name: 'Distribution of r',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks'],
+  title: 'optional',
+  colors: SIGNED_COLORS,
+};
+
+/** Gene → pathways: coupling to each pathway, pathway names on the y axis (#20). */
+export const COUPLING_SPEC: ChartFormatSpec = {
+  id: 'ivcca.gene-pathways.coupling',
+  name: 'Coupling to pathways',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'labels', 'legend'],
+  targetLabels: { labels: 'Pathway labels' },
+  text: { labels: { fontSize: 11, fontColor: INK.primary } },
+  tickTargets: { yaxis: 'labels' },
+  title: 'optional',
+  colors: [
+    { key: 'meanAbs', label: 'Mean |r|', default: SERIES[0] },
+    { key: 'mean', label: 'Mean r', default: SERIES[1] },
+  ],
+};
+
+/** Gene → pathways: the gene against each gene of one pathway (#21). */
+export const PATHWAY_DETAIL_SPEC: ChartFormatSpec = {
+  id: 'ivcca.gene-pathways.detail',
+  name: 'Gene vs pathway genes',
+  fonts: 'browser',
+  ...BAR_CHART_TEXT,
+  title: 'optional',
+  colors: SIGNED_COLORS,
+};
+
+/**
+ * Multi-pathway CECI (#22). One element styles the tick labels of both axes; it keeps the colour of the
+ * pathway names (ink). The threshold label is the chart's only annotation.
+ */
+export const CECI_SPEC: ChartFormatSpec = {
+  id: 'ivcca.ceci',
+  name: 'CECI by pathway',
+  fonts: 'browser',
+  targets: ['title', 'axis', 'ticks', 'labels'],
+  targetLabels: { labels: 'Threshold label' },
+  text: { ticks: { fontSize: 11, fontColor: INK.primary }, labels: { fontSize: 11, fontColor: INK.secondary } },
+  title: 'optional',
+  colors: [
+    { key: 'significant', label: 'Significant (z ≥ 1.96)', default: SERIES[0] },
+    { key: 'other', label: 'Other pathways', default: '#9ec5f4' },
+  ],
+};
+
+/** Pathway ↔ pathway: Venn diagram, drawn as SVG (#23). */
+export const VENN_SPEC: ChartFormatSpec = {
+  id: 'ivcca.compare.venn',
+  name: 'Overlap',
+  fonts: 'browser',
+  targets: ['title', 'labels', 'legend'],
+  targetLabels: { labels: 'Counts', legend: 'Set names' },
+  text: { labels: { fontSize: 20, fontColor: INK.primary }, legend: { fontSize: 13, fontColor: '#334155' } },
+  title: 'optional',
+  colors: [
+    { key: 'a', label: 'Set A', default: SERIES[0] },
+    { key: 'b', label: 'Set B', default: SERIES[1] },
+  ],
+};
+
+/** Format of one chart: its state, its Format drawer and the drawer's Save buttons. */
+function useChartFormatting(spec: ChartFormatSpec, exportAs: (format: ChartExportFormat) => Promise<unknown>) {
+  const { format, applied, setFormat, reset } = useChartFormat(spec);
+  const drawer = useChartFormatDrawer(spec.id);
+  const saving = useExportAction(exportAs);
+  return { spec, format, applied, setFormat, reset, drawer, saving };
+}
+
+type ChartFormatting = ReturnType<typeof useChartFormatting>;
+
+/** A chart card's Format button and Export menu. */
+function ChartActions({ chart, onExport }: { chart: ChartFormatting; onExport: (format: ChartExportFormat) => Promise<unknown> }) {
+  return (
+    <>
+      <ChartFormatButton open={chart.drawer.open} onClick={chart.drawer.toggle} />
+      <ExportMenu onExport={onExport} />
+    </>
+  );
+}
+
+/** A chart's Format drawer (portalled to the page, so it may sit anywhere in the card). */
+function FormatDrawer({ chart, defaultTitle }: { chart: ChartFormatting; defaultTitle: string }) {
+  return (
+    <ChartFormatDrawer open={chart.drawer.open} onClose={() => chart.drawer.setOpen(false)} title={chart.spec.name}>
+      <ChartFormatPanel
+        spec={chart.spec}
+        format={chart.format}
+        onChange={chart.setFormat}
+        onReset={chart.reset}
+        defaultTitle={defaultTitle}
+        onExport={chart.saving.run}
+        exporting={chart.saving.exporting}
+        error={chart.saving.error}
+      />
+    </ChartFormatDrawer>
+  );
+}
+
+/** Colour key in a card subtitle; it follows the chart's current colours. */
+function Swatch({ color }: { color: string }) {
+  return <span aria-hidden className="mr-1 inline-block h-2.5 w-2.5 rounded-sm align-middle" style={{ backgroundColor: color }} />;
+}
+
+/**
+ * Top margin that holds a one-row legend placed just above the plot (y 1.02, anchored at its bottom), as
+ * Plotly would push the margin for it. Plotly does not know that an in-chart title's band is part of the top
+ * margin, so without this the legend would sit in the band, over the title. Plotly's legend row is
+ * max(1.3 × font size, 16) + 3 px high plus 2 × 5 px padding, and it sits 2 % of the plot height above the plot.
+ */
+export function topLegendMargin(legendFontSize: number, height: number, bottomMargin: number): number {
+  const legend = Math.ceil(Math.max(legendFontSize * 1.3, 16) + 3 + 10);
+  return Math.ceil((legend + 0.02 * (height - bottomMargin)) / 1.02);
+}
 
 /* ------------------------------------------------------------------ */
 /* Shared pieces                                                       */
@@ -161,20 +370,28 @@ function MissingGenes({ missing }: { missing: string[] }) {
   );
 }
 
-/** Horizontal bar chart of signed values (red positive / blue negative), or one hue for magnitudes. */
+/**
+ * Horizontal bar chart of signed values (positive / negative colours, keyed in the subtitle), or one hue
+ * for magnitudes. Its spec has the colours 'positive' and 'negative', or 'bar' for magnitudes.
+ */
 function SignedBars({
+  spec,
   labels,
   values,
   title,
+  chartTitle,
   subtitle,
   xTitle,
   exportName,
   range,
   magnitude,
 }: {
+  spec: ChartFormatSpec;
   labels: string[];
   values: number[];
   title: string;
+  /** Default in-chart title, when it should name more than the card title does (default: the card title). */
+  chartTitle?: string;
   subtitle?: string;
   xTitle: string;
   exportName: string;
@@ -182,37 +399,80 @@ function SignedBars({
   magnitude?: boolean;
 }) {
   const { onInitialized, exportAs } = useChartExport(exportName);
+  const chart = useChartFormatting(spec, exportAs);
+  const { bar, positive, negative } = chart.applied.colors;
   const height = Math.max(240, Math.min(900, labels.length * 22 + 80));
+  const data = useMemo(
+    () => [
+      {
+        type: 'bar',
+        orientation: 'h',
+        y: labels,
+        x: values,
+        marker: { color: magnitude ? bar : values.map((v) => (v >= 0 ? positive : negative)) },
+        width: 0.7,
+        hovertemplate: '<b>%{y}</b><br>%{x:.3f}<extra></extra>',
+      },
+    ],
+    [labels, values, magnitude, bar, positive, negative],
+  );
+  const rangeMin = range?.[0];
+  const rangeMax = range?.[1];
+  const layout = useMemo(
+    () => ({
+      margin: { l: 12, r: 24, t: 8, b: 48 },
+      xaxis: {
+        title: { text: xTitle },
+        range: rangeMin === undefined || rangeMax === undefined ? undefined : [rangeMin, rangeMax],
+        zeroline: true,
+        zerolinecolor: INK.axis,
+      },
+      yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false },
+      bargap: 0.2,
+      showlegend: false,
+    }),
+    [xTitle, rangeMin, rangeMax],
+  );
+  const defaultTitle = chartTitle ?? title;
   return (
-    <Card title={title} subtitle={subtitle} actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
+    <Card
+      title={title}
+      subtitle={
+        magnitude ? (
+          subtitle
+        ) : (
+          <>
+            {subtitle ? `${subtitle} · ` : null}
+            <Swatch color={positive} />
+            {'positive, '}
+            <Swatch color={negative} />
+            {'negative'}
+          </>
+        )
+      }
+      actions={<ChartActions chart={chart} onExport={exportAs} />}
+      bodyClassName="p-2"
+    >
       <Chart
         onInitialized={onInitialized}
         height={height}
-        data={[
-          {
-            type: 'bar',
-            orientation: 'h',
-            y: labels,
-            x: values,
-            marker: { color: magnitude ? SERIES[0] : values.map((v) => (v >= 0 ? SERIES[7] : SERIES[0])) },
-            width: 0.7,
-            hovertemplate: '<b>%{y}</b><br>%{x:.3f}<extra></extra>',
-          },
-        ]}
-        layout={{
-          margin: { l: 12, r: 24, t: 8, b: 48 },
-          xaxis: { title: { text: xTitle }, range, zeroline: true, zerolinecolor: INK.axis },
-          yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false, tickfont: { size: 11, color: INK.primary } },
-          bargap: 0.2,
-          showlegend: false,
-        }}
+        data={data}
+        layout={layout}
+        format={{ spec, value: chart.applied, defaultTitle }}
       />
+      <FormatDrawer chart={chart} defaultTitle={defaultTitle} />
     </Card>
   );
 }
 
+/** Plotly colour scale of a block heatmap: blue – red unless purple – green is chosen. */
+function heatmapScale(palette: string | undefined) {
+  return PALETTES[palette === 'purple-green' ? 'purple-green' : 'blue-red'].scale;
+}
+
 /** Heatmap of a block of the full matrix (a pathway against itself, or one group against another). */
 function BlockHeatmap({
+  spec,
   matrix,
   rows,
   cols,
@@ -223,6 +483,7 @@ function BlockHeatmap({
   rowTitle,
   colTitle,
 }: {
+  spec: ChartFormatSpec;
   matrix: MatrixData;
   rows: number[];
   cols: number[];
@@ -234,55 +495,67 @@ function BlockHeatmap({
   colTitle?: string;
 }) {
   const { onInitialized, exportAs } = useChartExport(exportName);
+  const chart = useChartFormatting(spec, exportAs);
   const grid = useMemo(() => blockGrid(matrix, rows, cols, lowerTriangle), [matrix, rows, cols, lowerTriangle]);
   const maxDim = Math.max(rows.length, cols.length);
   const labels = maxDim <= 70;
   const height = Math.min(640, Math.max(300, rows.length * (labels ? 15 : 4) + 130));
+  const gap = maxDim <= 40 ? 1 : 0;
+  const colorscale = heatmapScale(chart.applied.palette);
+  const data = useMemo(
+    () => [
+      {
+        type: 'heatmap',
+        z: grid.z,
+        x: grid.x,
+        y: grid.y,
+        zmin: -1,
+        zmax: 1,
+        zmid: 0,
+        colorscale,
+        hoverongaps: false,
+        xgap: gap,
+        ygap: gap,
+        hovertemplate: '<b>%{y}</b> × <b>%{x}</b><br>r = %{z:.3f}<extra></extra>',
+        colorbar: { thickness: 10, len: 0.7, outlinewidth: 0, title: { text: 'r', side: 'top' } },
+      },
+    ],
+    [grid, gap, colorscale],
+  );
+  const square = rows.length === cols.length;
+  const layout = useMemo(
+    () => ({
+      margin: { l: 8, r: 8, t: 8, b: 8 },
+      xaxis: {
+        type: 'category',
+        tickangle: -90,
+        showgrid: false,
+        zeroline: false,
+        showticklabels: labels,
+        title: { text: colTitle ?? '' },
+      },
+      yaxis: {
+        type: 'category',
+        autorange: 'reversed',
+        showgrid: false,
+        zeroline: false,
+        scaleanchor: square ? 'x' : undefined,
+        showticklabels: labels,
+        title: { text: rowTitle ?? '' },
+      },
+    }),
+    [labels, square, rowTitle, colTitle],
+  );
   return (
-    <Card title={title} subtitle={subtitle} actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
+    <Card title={title} subtitle={subtitle} actions={<ChartActions chart={chart} onExport={exportAs} />} bodyClassName="p-2">
       <Chart
         onInitialized={onInitialized}
         height={height}
-        data={[
-          {
-            type: 'heatmap',
-            z: grid.z,
-            x: grid.x,
-            y: grid.y,
-            zmin: -1,
-            zmax: 1,
-            zmid: 0,
-            colorscale: PALETTES['blue-red'].scale,
-            hoverongaps: false,
-            xgap: maxDim <= 40 ? 1 : 0,
-            ygap: maxDim <= 40 ? 1 : 0,
-            hovertemplate: '<b>%{y}</b> × <b>%{x}</b><br>r = %{z:.3f}<extra></extra>',
-            colorbar: { thickness: 10, len: 0.7, outlinewidth: 0, title: { text: 'r', side: 'top' } },
-          },
-        ]}
-        layout={{
-          margin: { l: 8, r: 8, t: 8, b: 8 },
-          xaxis: {
-            type: 'category',
-            tickangle: -90,
-            showgrid: false,
-            zeroline: false,
-            tickfont: { size: 10 },
-            showticklabels: labels,
-            title: { text: colTitle ?? '' },
-          },
-          yaxis: {
-            type: 'category',
-            autorange: 'reversed',
-            showgrid: false,
-            zeroline: false,
-            scaleanchor: rows.length === cols.length ? 'x' : undefined,
-            tickfont: { size: 10 },
-            showticklabels: labels,
-            title: { text: rowTitle ?? '' },
-          },
-        }}
+        data={data}
+        layout={layout}
+        format={{ spec, value: chart.applied, defaultTitle: title }}
       />
+      <FormatDrawer chart={chart} defaultTitle={title} />
     </Card>
   );
 }
@@ -301,7 +574,15 @@ function SinglePathway({ matrix }: { matrix: MatrixData }) {
   const match = useMemo(() => (set ? matchGenes(matrix, set.genes) : null), [set, matrix]);
   const ranking = useMemo(() => (match ? pathwayRanking(matrix, match.matched) : []), [match, matrix]);
   const stats = useMemo(() => (match ? withinStats(matrix, match.matched) : null), [match, matrix]);
-  const order = state.order === 'ranked' ? ranking.map((r) => r.gene) : match?.matched ?? [];
+  const order = useMemo(
+    () => (state.order === 'ranked' ? ranking.map((r) => r.gene) : match?.matched ?? []),
+    [state.order, ranking, match],
+  );
+  // Memoized, so the charts keep their arrays (and zoom) while the panel re-renders.
+  const connectivity = useMemo(() => {
+    const top = ranking.slice(0, 40);
+    return { labels: top.map((r) => matrix.genes[r.gene]), values: top.map((r) => r.score) };
+  }, [ranking, matrix]);
   const found = match?.matched.length ?? 0;
 
   return (
@@ -355,6 +636,7 @@ function SinglePathway({ matrix }: { matrix: MatrixData }) {
 
             <div className="grid items-start gap-4 2xl:grid-cols-2">
               <BlockHeatmap
+                spec={PATHWAY_HEATMAP_SPEC}
                 matrix={matrix}
                 rows={order}
                 cols={order}
@@ -364,10 +646,12 @@ function SinglePathway({ matrix }: { matrix: MatrixData }) {
                 exportName={`ivcca_pathway_matrix_${set.name}`}
               />
               <SignedBars
+                spec={CONNECTIVITY_SPEC}
                 title="Genes by connectivity within the pathway"
+                chartTitle={`Genes by connectivity within ${set.name}`}
                 subtitle={ranking.length > 40 ? 'Top 40 · mean |r| to the other pathway genes' : 'Mean |r| to the other pathway genes'}
-                labels={ranking.slice(0, 40).map((r) => matrix.genes[r.gene])}
-                values={ranking.slice(0, 40).map((r) => r.score)}
+                labels={connectivity.labels}
+                values={connectivity.values}
                 xTitle="Mean |r| within pathway"
                 exportName="ivcca_pathway_ranking"
                 range={[0, 1]}
@@ -424,10 +708,51 @@ function SinglePathway({ matrix }: { matrix: MatrixData }) {
 
 type GeneGenesState = { gene: number | null; sign: 'both' | 'positive' | 'negative'; limitIds: string[]; partners: number };
 
+/** Histogram of a gene's r with every other gene, positive and negative bins in their own colours. */
+function GeneRDistribution({ geneName, hist, total }: { geneName: string; hist: ReturnType<typeof histogram>; total: number }) {
+  const { onInitialized, exportAs } = useChartExport('ivcca_gene_r_distribution');
+  const chart = useChartFormatting(R_DISTRIBUTION_SPEC, exportAs);
+  const { positive, negative } = chart.applied.colors;
+  const title = `Distribution of r with ${geneName}`;
+  const data = useMemo(
+    () => [
+      {
+        type: 'bar',
+        x: hist.centers,
+        y: hist.counts,
+        width: hist.width * 0.86,
+        marker: { color: hist.centers.map((c) => (c >= 0 ? positive : negative)) },
+        hovertemplate: 'r %{x:.2f}<br>%{y} genes<extra></extra>',
+      },
+    ],
+    [hist, positive, negative],
+  );
+  const layout = useMemo(
+    () => ({
+      margin: { l: 56, r: 16, t: 12, b: 48 },
+      xaxis: { title: { text: `r with ${geneName}` }, range: [-1, 1], showgrid: false, zeroline: false },
+      yaxis: { title: { text: 'Genes' }, rangemode: 'tozero' },
+      bargap: 0,
+    }),
+    [geneName],
+  );
+  return (
+    <Card title={title} subtitle={`${total.toLocaleString()} genes`} actions={<ChartActions chart={chart} onExport={exportAs} />} bodyClassName="p-2">
+      <Chart
+        onInitialized={onInitialized}
+        height={320}
+        data={data}
+        layout={layout}
+        format={{ spec: R_DISTRIBUTION_SPEC, value: chart.applied, defaultTitle: title }}
+      />
+      <FormatDrawer chart={chart} defaultTitle={title} />
+    </Card>
+  );
+}
+
 function GeneToGenes({ matrix }: { matrix: MatrixData }) {
   const { geneSets } = useIvcca();
   const [state, update] = useToolState<GeneGenesState>('gene-genes', { gene: null, sign: 'both', limitIds: [], partners: 25 });
-  const { onInitialized, exportAs } = useChartExport('ivcca_gene_r_distribution');
   const limitSet = selectedSets(geneSets, state.limitIds)[0];
 
   const rows = useMemo(() => {
@@ -442,7 +767,15 @@ function GeneToGenes({ matrix }: { matrix: MatrixData }) {
     return out.sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
   }, [state.gene, matrix, limitSet]);
 
-  const shown = rows.filter((r) => (state.sign === 'both' ? true : state.sign === 'positive' ? r.r > 0 : r.r < 0));
+  const shown = useMemo(
+    () => rows.filter((r) => (state.sign === 'both' ? true : state.sign === 'positive' ? r.r > 0 : r.r < 0)),
+    [rows, state.sign],
+  );
+  // Memoized, so the chart keeps its arrays (and zoom) while the panel re-renders.
+  const partnerBars = useMemo(() => {
+    const top = shown.slice(0, 30);
+    return { labels: top.map((r) => matrix.genes[r.gene]), values: top.map((r) => r.r) };
+  }, [shown, matrix]);
   const strong = rows.filter((r) => Math.abs(r.r) >= 0.7);
   const meanAbs = rows.length ? rows.reduce((s, r) => s + Math.abs(r.r), 0) / rows.length : NaN;
   const geneName = state.gene !== null ? matrix.genes[state.gene] : '';
@@ -508,36 +841,16 @@ function GeneToGenes({ matrix }: { matrix: MatrixData }) {
             </div>
             <div className="grid items-start gap-4 2xl:grid-cols-2">
               <SignedBars
+                spec={PARTNERS_SPEC}
                 title={`Strongest partners of ${geneName}`}
-                subtitle={`Top ${Math.min(30, shown.length)} by |r| · red positive, blue negative`}
-                labels={shown.slice(0, 30).map((r) => matrix.genes[r.gene])}
-                values={shown.slice(0, 30).map((r) => r.r)}
+                subtitle={`Top ${Math.min(30, shown.length)} by |r|`}
+                labels={partnerBars.labels}
+                values={partnerBars.values}
                 xTitle={`r with ${geneName}`}
                 exportName={`ivcca_${geneName}_partners`}
                 range={[-1, 1]}
               />
-              <Card title={`Distribution of r with ${geneName}`} subtitle={`${rows.length.toLocaleString()} genes`} actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
-                <Chart
-                  onInitialized={onInitialized}
-                  height={320}
-                  data={[
-                    {
-                      type: 'bar',
-                      x: hist.centers,
-                      y: hist.counts,
-                      width: hist.width * 0.86,
-                      marker: { color: hist.centers.map((c) => (c >= 0 ? SERIES[7] : SERIES[0])) },
-                      hovertemplate: 'r %{x:.2f}<br>%{y} genes<extra></extra>',
-                    },
-                  ]}
-                  layout={{
-                    margin: { l: 56, r: 16, t: 12, b: 48 },
-                    xaxis: { title: { text: `r with ${geneName}` }, range: [-1, 1], showgrid: false, zeroline: false },
-                    yaxis: { title: { text: 'Genes' }, rangemode: 'tozero' },
-                    bargap: 0,
-                  }}
-                />
-              </Card>
+              <GeneRDistribution geneName={geneName} hist={hist} total={rows.length} />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-200 bg-violet-50/70 px-4 py-3">
               <p className="text-sm text-violet-950">
@@ -601,11 +914,62 @@ type PathwayCoupling = {
   strong: number;
 };
 
+/** Bottom margin of the coupling chart (the legend's top margin is computed from the chart's height). */
+const COUPLING_MARGIN_BOTTOM = 48;
+
+/** Mean |r| and mean r of one gene with each pathway, the legend above the plot. */
+function PathwayCouplingChart({ geneName, couplings }: { geneName: string; couplings: PathwayCoupling[] }) {
+  const { onInitialized, exportAs } = useChartExport('ivcca_gene_to_pathways');
+  const chart = useChartFormatting(COUPLING_SPEC, exportAs);
+  const { applied } = chart;
+  const { meanAbs: meanAbsColor, mean: meanColor } = applied.colors;
+  const title = `${geneName} · coupling to ${couplings.length} pathways`;
+  const height = Math.max(240, Math.min(900, couplings.length * 40 + 110));
+  // With an in-chart title the top margin holds the legend, so the title's band goes above the legend.
+  const top = applied.showTitle ? topLegendMargin(applied.text.legend.fontSize, height, COUPLING_MARGIN_BOTTOM) : 8;
+  const data = useMemo(() => {
+    const labels = couplings.map((c) => c.set.name);
+    return [
+      { type: 'bar', orientation: 'h', name: 'Mean |r|', y: labels, x: couplings.map((c) => c.meanAbs), marker: { color: meanAbsColor }, hovertemplate: '<b>%{y}</b><br>Mean |r| %{x:.3f}<extra></extra>' },
+      { type: 'bar', orientation: 'h', name: 'Mean r', y: labels, x: couplings.map((c) => c.mean), marker: { color: meanColor }, hovertemplate: '<b>%{y}</b><br>Mean r %{x:.3f}<extra></extra>' },
+    ];
+  }, [couplings, meanAbsColor, meanColor]);
+  const layout = useMemo(
+    () => ({
+      barmode: 'group',
+      bargap: 0.3,
+      bargroupgap: 0.08,
+      margin: { l: 12, r: 24, t: top, b: COUPLING_MARGIN_BOTTOM },
+      xaxis: { title: { text: `Correlation with ${geneName}` }, range: [-1, 1], zerolinecolor: INK.axis },
+      yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false },
+      legend: { orientation: 'h', x: 0, y: 1.02, yanchor: 'bottom' },
+    }),
+    [geneName, top],
+  );
+  return (
+    <Card
+      title={title}
+      subtitle="Click a pathway in the table below for gene-level detail"
+      actions={<ChartActions chart={chart} onExport={exportAs} />}
+      bodyClassName="p-2"
+    >
+      <Chart
+        onInitialized={onInitialized}
+        height={height}
+        data={data}
+        layout={layout}
+        format={{ spec: COUPLING_SPEC, value: applied, defaultTitle: title }}
+      />
+      <FormatDrawer chart={chart} defaultTitle={title} />
+    </Card>
+  );
+}
+
 function GeneToPathways({ matrix }: { matrix: MatrixData }) {
   const { geneSets } = useIvcca();
   const [state, update] = useToolState<GenePathwaysState>('gene-pathways', { gene: null, setIds: [], detail: null });
-  const sets = selectedSets(geneSets, state.setIds);
-  const { onInitialized, exportAs } = useChartExport('ivcca_gene_to_pathways');
+  // Memoized, so the couplings (and the charts' arrays) stay the same while the panel re-renders.
+  const sets = useMemo(() => selectedSets(geneSets, state.setIds), [geneSets, state.setIds]);
 
   const couplings = useMemo<PathwayCoupling[]>(() => {
     if (state.gene === null) return [];
@@ -633,7 +997,10 @@ function GeneToPathways({ matrix }: { matrix: MatrixData }) {
 
   const geneName = state.gene !== null ? matrix.genes[state.gene] : '';
   const detail = couplings.find((c) => c.set.id === state.detail) ?? couplings[0];
-  const labels = couplings.map((c) => c.set.name);
+  const detailBars = useMemo(() => {
+    const top = detail ? detail.values.slice(0, 60) : [];
+    return { labels: top.map((v) => matrix.genes[v.gene]), values: top.map((v) => v.r) };
+  }, [detail, matrix]);
 
   return (
     <div>
@@ -659,27 +1026,7 @@ function GeneToPathways({ matrix }: { matrix: MatrixData }) {
           <EmptyState title="Choose a gene and one or more pathways" description="The gene is correlated with every member of each pathway found in the dataset." />
         ) : (
           <div className="space-y-4">
-            {couplings.length > 1 && (
-              <Card title={`${geneName} · coupling to ${couplings.length} pathways`} subtitle="Click a pathway in the table below for gene-level detail" actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
-                <Chart
-                  onInitialized={onInitialized}
-                  height={Math.max(240, Math.min(900, couplings.length * 40 + 110))}
-                  data={[
-                    { type: 'bar', orientation: 'h', name: 'Mean |r|', y: labels, x: couplings.map((c) => c.meanAbs), marker: { color: SERIES[0] }, hovertemplate: '<b>%{y}</b><br>Mean |r| %{x:.3f}<extra></extra>' },
-                    { type: 'bar', orientation: 'h', name: 'Mean r', y: labels, x: couplings.map((c) => c.mean), marker: { color: SERIES[1] }, hovertemplate: '<b>%{y}</b><br>Mean r %{x:.3f}<extra></extra>' },
-                  ]}
-                  layout={{
-                    barmode: 'group',
-                    bargap: 0.3,
-                    bargroupgap: 0.08,
-                    margin: { l: 12, r: 24, t: 8, b: 48 },
-                    xaxis: { title: { text: `Correlation with ${geneName}` }, range: [-1, 1], zerolinecolor: INK.axis },
-                    yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false, tickfont: { size: 11, color: INK.primary } },
-                    legend: { orientation: 'h', x: 0, y: 1.02, yanchor: 'bottom' },
-                  }}
-                />
-              </Card>
-            )}
+            {couplings.length > 1 && <PathwayCouplingChart geneName={geneName} couplings={couplings} />}
             <Card title="Pathways">
               <DataTable
                 rows={couplings}
@@ -739,10 +1086,11 @@ function GeneToPathways({ matrix }: { matrix: MatrixData }) {
                 </div>
                 <MissingGenes missing={detail.missing} />
                 <SignedBars
+                  spec={PATHWAY_DETAIL_SPEC}
                   title={`${geneName} vs each gene of ${detail.set.name}`}
-                  subtitle={`${detail.values.length > 60 ? 'Strongest 60 by |r|' : 'Sorted by |r|'} · red positive, blue negative`}
-                  labels={detail.values.slice(0, 60).map((v) => matrix.genes[v.gene])}
-                  values={detail.values.slice(0, 60).map((v) => v.r)}
+                  subtitle={detail.values.length > 60 ? 'Strongest 60 by |r|' : 'Sorted by |r|'}
+                  labels={detailBars.labels}
+                  values={detailBars.values}
                   xTitle={`r with ${geneName}`}
                   exportName={`ivcca_${geneName}_vs_${detail.set.name}`}
                   range={[-1, 1]}
@@ -786,12 +1134,75 @@ function GeneToPathways({ matrix }: { matrix: MatrixData }) {
 
 type CeciState = { setIds: string[]; minGenes: number; useSorted: boolean; result: (MultiPathwayResponse & { requested: string[] }) | null };
 
+/** CECI at z = 1.96 (the dotted line). */
+const CECI_Z_LINE = 7.908 + 1.96 * 2.0605;
+
+/** CECI by pathway, the pathways with z ≥ 1.96 in their own colour. */
+function CeciChart({ rows }: { rows: MultiPathwayRow[] }) {
+  const { onInitialized, exportAs } = useChartExport('ivcca_ceci');
+  const chart = useChartFormatting(CECI_SPEC, exportAs);
+  const { significant, other } = chart.applied.colors;
+  const title = 'CECI by pathway';
+  // The threshold label sits in the top margin, which grows with its size (24 px at the default 11 px).
+  const top = Math.max(24, Math.round(chart.applied.text.labels.fontSize * 1.3) + 10);
+  const data = useMemo(
+    () => [
+      {
+        type: 'bar',
+        orientation: 'h',
+        y: rows.map((r) => stripExt(r.pathway_file)),
+        x: rows.map((r) => r.ceci ?? 0),
+        customdata: rows.map((r) => [r.z_score ?? 0, r.pai, r.pci_b ?? r.pci_a]),
+        marker: { color: rows.map((r) => ((r.z_score ?? 0) >= 1.96 ? significant : other)) },
+        width: 0.65,
+        hovertemplate: '<b>%{y}</b><br>CECI %{x:.2f}<br>z = %{customdata[0]:.2f}<br>PAI %{customdata[1]:.3f} · PCI %{customdata[2]:.3f}<extra></extra>',
+      },
+    ],
+    [rows, significant, other],
+  );
+  const layout = useMemo(
+    () => ({
+      margin: { l: 12, r: 24, t: top, b: 48 },
+      xaxis: { title: { text: 'CECI' }, zeroline: false, rangemode: 'tozero' },
+      yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false },
+      shapes: [{ type: 'line', xref: 'x', yref: 'paper', x0: CECI_Z_LINE, x1: CECI_Z_LINE, y0: 0, y1: 1, line: { color: INK.primary, width: 1, dash: 'dot' } }],
+      // Styled by the "Threshold label" text element.
+      annotations: [{ x: CECI_Z_LINE, y: 1, xref: 'x', yref: 'paper', yanchor: 'bottom', text: 'z = 1.96', showarrow: false }],
+      showlegend: false,
+    }),
+    [top],
+  );
+  return (
+    <Card
+      title={title}
+      subtitle={
+        <>
+          <Swatch color={significant} />
+          {'z ≥ 1.96 · '}
+          <Swatch color={other} />
+          {'other pathways · dotted line marks z = 1.96'}
+        </>
+      }
+      actions={<ChartActions chart={chart} onExport={exportAs} />}
+      bodyClassName="p-2"
+    >
+      <Chart
+        onInitialized={onInitialized}
+        height={Math.max(260, Math.min(900, rows.length * 30 + 100))}
+        data={data}
+        layout={layout}
+        format={{ spec: CECI_SPEC, value: chart.applied, defaultTitle: title }}
+      />
+      <FormatDrawer chart={chart} defaultTitle={title} />
+    </Card>
+  );
+}
+
 function Ceci({ matrix }: { matrix: MatrixData }) {
   const { geneSets, run, busy, errors, clearError } = useIvcca();
   const [state, update] = useToolState<CeciState>('ceci', { setIds: [], minGenes: 5, useSorted: false, result: null });
   const sets = selectedSets(geneSets, state.setIds);
   const res = state.result;
-  const { onInitialized, exportAs } = useChartExport('ivcca_ceci');
 
   const compute = async () => {
     if (!sets.length) return;
@@ -804,7 +1215,6 @@ function Ceci({ matrix }: { matrix: MatrixData }) {
   const rows = res?.pathways ?? [];
   const skipped = res ? res.requested.filter((name) => !rows.some((r) => stripExt(r.pathway_file) === name.replace(/[\\/:*?"<>|]+/g, '_').trim())) : [];
   const significant = rows.filter((r) => (r.z_score ?? 0) >= 1.96).length;
-  const zLine = 7.908 + 1.96 * 2.0605;
 
   return (
     <div>
@@ -854,34 +1264,7 @@ function Ceci({ matrix }: { matrix: MatrixData }) {
                 <Notice tone="warn">Skipped (fewer than {state.minGenes} genes in the data): {skipped.join(', ')}</Notice>
               </div>
             )}
-            {rows.length > 0 && (
-              <Card title="CECI by pathway" subtitle="Dark bars: z ≥ 1.96 · dotted line marks z = 1.96" actions={<ExportMenu onExport={exportAs} />} bodyClassName="p-2">
-                <Chart
-                  onInitialized={onInitialized}
-                  height={Math.max(260, Math.min(900, rows.length * 30 + 100))}
-                  data={[
-                    {
-                      type: 'bar',
-                      orientation: 'h',
-                      y: rows.map((r) => stripExt(r.pathway_file)),
-                      x: rows.map((r) => r.ceci ?? 0),
-                      customdata: rows.map((r) => [r.z_score ?? 0, r.pai, r.pci_b ?? r.pci_a]),
-                      marker: { color: rows.map((r) => ((r.z_score ?? 0) >= 1.96 ? SERIES[0] : '#9ec5f4')) },
-                      width: 0.65,
-                      hovertemplate: '<b>%{y}</b><br>CECI %{x:.2f}<br>z = %{customdata[0]:.2f}<br>PAI %{customdata[1]:.3f} · PCI %{customdata[2]:.3f}<extra></extra>',
-                    },
-                  ]}
-                  layout={{
-                    margin: { l: 12, r: 24, t: 24, b: 48 },
-                    xaxis: { title: { text: 'CECI' }, zeroline: false, rangemode: 'tozero' },
-                    yaxis: { type: 'category', autorange: 'reversed', automargin: true, showgrid: false, tickfont: { size: 11, color: INK.primary } },
-                    shapes: [{ type: 'line', xref: 'x', yref: 'paper', x0: zLine, x1: zLine, y0: 0, y1: 1, line: { color: INK.primary, width: 1, dash: 'dot' } }],
-                    annotations: [{ x: zLine, y: 1, xref: 'x', yref: 'paper', yanchor: 'bottom', text: 'z = 1.96', showarrow: false, font: { size: 11, color: INK.secondary } }],
-                    showlegend: false,
-                  }}
-                />
-              </Card>
-            )}
+            {rows.length > 0 && <CeciChart rows={rows} />}
             <Card className="mt-4" title="Pathway scores">
               <DataTable<MultiPathwayRow>
                 rows={rows}
@@ -963,9 +1346,84 @@ function vennGeometry(sizeA: number, sizeB: number, overlap: number) {
   return { rA, rB, d: (lo + hi) / 2 };
 }
 
-function Venn({ nameA, nameB, onlyA, both, onlyB }: { nameA: string; nameB: string; onlyA: number; both: number; onlyB: number }) {
-  const W = 520;
-  const H = 260;
+/** The Venn diagram's drawing area; an in-chart title adds a band above it and the set names one below. */
+const VENN_WIDTH = 520;
+const VENN_HEIGHT = 260;
+/** Room kept free at the sides for the title and the set names. */
+const VENN_PAD_X = 20;
+/** Set names: gap below the diagram, between two rows, and below the last row. */
+const VENN_LEGEND_GAP = 8;
+const VENN_LEGEND_ROW_GAP = 4;
+const VENN_LEGEND_PAD_BOTTOM = 12;
+
+export type VennSets = { nameA: string; nameB: string; onlyA: number; both: number; onlyB: number };
+export type TextFont = { family: string; size: number; weight: number };
+/** Width of a text in CSS pixels. */
+export type TextMeasure = (text: string, font: TextFont) => number;
+
+type VennCircle = { cx: number; cy: number; r: number };
+
+export type VennLayout = {
+  width: number;
+  height: number;
+  /** The in-chart title (left-aligned, `y` is its baseline), or null when it is hidden. */
+  title: { x: number; y: number; text: string } | null;
+  circles: { a: VennCircle; b: VennCircle };
+  /** One count per region that has genes, centred on `x`, `y` is the baseline. */
+  counts: Array<{ key: 'a' | 'both' | 'b'; x: number; y: number; value: number }>;
+  /** Set name and size of each set behind a swatch of its colour; `y` is the text baseline. */
+  legend: Array<{
+    key: 'a' | 'b';
+    swatch: VennCircle;
+    y: number;
+    name: { x: number; text: string };
+    size: { x: number; text: string };
+  }>;
+};
+
+let measureContext: CanvasRenderingContext2D | null | undefined;
+
+/** Text width from the browser's canvas; a rough estimate where there is none (server, tests). */
+function measureText(text: string, font: TextFont): number {
+  if (measureContext === undefined) {
+    try {
+      measureContext = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+    } catch {
+      measureContext = null;
+    }
+  }
+  if (!measureContext) return text.length * font.size * 0.6;
+  measureContext.font = `${font.weight} ${font.size}px ${font.family}`;
+  return measureContext.measureText(text).width;
+}
+
+/** `text`, shortened with "…" when it is wider than `maxWidth`. */
+function fitText(text: string, maxWidth: number, width: (text: string) => number): string {
+  if (width(text) <= maxWidth) return text;
+  const chars = Array.from(text);
+  const shortened = (n: number) => `${chars.slice(0, n).join('').trimEnd()}…`;
+  let lo = 0;
+  let hi = chars.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (width(shortened(mid)) <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return shortened(lo);
+}
+
+/**
+ * Layout of the Venn diagram SVG: the diagram as before (520 × 260), the optional title above it and the
+ * set names with their sizes below it, in one centred row or, when they do not fit, one row each (a name
+ * too long for the width is shortened with "…"). Text sizes come from the chart format.
+ */
+export function vennLayout(sets: VennSets, format: ChartFormat, title: string, measure: TextMeasure = measureText): VennLayout {
+  const { nameA, nameB, onlyA, both, onlyB } = sets;
+  const W = VENN_WIDTH;
+  const H = VENN_HEIGHT;
+  const band = titleBandHeight(VENN_SPEC, format);
+  const maxTextWidth = W - 2 * VENN_PAD_X;
+
   const g = vennGeometry(Math.max(1, onlyA + both), Math.max(1, onlyB + both), both);
   // Circle A is centred at 0, circle B at d; fit their combined extent into the canvas.
   const left = Math.min(-g.rA, g.d - g.rB);
@@ -973,7 +1431,7 @@ function Venn({ nameA, nameB, onlyA, both, onlyB }: { nameA: string; nameB: stri
   const scale = Math.min((W - 40) / (right - left), (H - 24) / (2 * Math.max(g.rA, g.rB)));
   const cx0 = W / 2 - ((left + right) / 2) * scale;
   const cx1 = cx0 + g.d * scale;
-  const cy = H / 2;
+  const cy = band + H / 2;
   const leftA = cx0 - g.rA * scale;
   const rightA = cx0 + g.rA * scale;
   const leftB = cx1 - g.rB * scale;
@@ -983,40 +1441,196 @@ function Venn({ nameA, nameB, onlyA, both, onlyB }: { nameA: string; nameB: stri
   const xBoth = (Math.max(leftA, leftB) + Math.min(rightA, rightB)) / 2;
   const xOnlyB = (Math.max(rightA, leftB) + rightB) / 2;
   const nested = onlyA === 0 || onlyB === 0;
+  // The baseline sits 0.3 em below the centre (6 px for the default 20 px counts).
+  const countY = cy + (format.text.labels.fontSize * 3) / 10;
+  const counts: VennLayout['counts'] = [];
+  if (onlyA > 0) counts.push({ key: 'a', x: nested && onlyB === 0 ? cx0 - g.rA * scale * 0.55 : xOnlyA, y: countY, value: onlyA });
+  if (both > 0) counts.push({ key: 'both', x: xBoth, y: countY, value: both });
+  if (onlyB > 0) counts.push({ key: 'b', x: nested && onlyA === 0 ? cx1 + g.rB * scale * 0.55 : xOnlyB, y: countY, value: onlyB });
+
+  // Title: bold and left-aligned, its cap height 8 px below the top, like the Plotly charts' titles.
+  const titleStyle = format.text.title;
+  const titleFont = { family: cssFontFamily(titleStyle.fontFamily), size: titleStyle.fontSize, weight: 700 };
+  const titleLayout =
+    band > 0
+      ? {
+          x: VENN_PAD_X,
+          y: 8 + titleStyle.fontSize * 0.7,
+          text: fitText(title, maxTextWidth, (text) => measure(text, titleFont)),
+        }
+      : null;
+
+  // Set names: swatch, name and size; the sizes scale with the font (13 px: 12 px swatch, 8 px gaps).
+  const size = format.text.legend.fontSize;
+  const family = cssFontFamily(format.text.legend.fontFamily);
+  const nameFont = { family, size, weight: 500 };
+  const sizeFont = { family, size, weight: 400 };
+  const swatchR = Math.round(size * 0.46);
+  const gap = Math.round(size * 0.6);
+  const entryGap = Math.round(size * 1.85);
+  const rowHeight = Math.round(size * 1.6);
+  const entries = [
+    { key: 'a' as const, name: nameA, total: onlyA + both },
+    { key: 'b' as const, name: nameB, total: onlyB + both },
+  ].map((entry) => {
+    const sizeText = String(entry.total);
+    const fixed = 2 * swatchR + 2 * gap + measure(sizeText, sizeFont);
+    const name = fitText(entry.name, maxTextWidth - fixed, (text) => measure(text, nameFont));
+    const nameWidth = measure(name, nameFont);
+    return { ...entry, name, nameWidth, sizeText, width: fixed + nameWidth };
+  });
+  const oneRow = entries[0].width + entryGap + entries[1].width <= maxTextWidth;
+  const legendTop = band + H + VENN_LEGEND_GAP;
+  const rowCentre = (row: number) => legendTop + row * (rowHeight + VENN_LEGEND_ROW_GAP) + rowHeight / 2;
+  const oneRowStart = (W - (entries[0].width + entryGap + entries[1].width)) / 2;
+  const legend = entries.map((entry, i) => {
+    const x = oneRow ? (i === 0 ? oneRowStart : oneRowStart + entries[0].width + entryGap) : (W - entry.width) / 2;
+    const centre = rowCentre(oneRow ? 0 : i);
+    const nameX = x + 2 * swatchR + gap;
+    return {
+      key: entry.key,
+      // The ring's stroke (2 px) is centred on r, so its outer edge is at swatchR.
+      swatch: { cx: x + swatchR, cy: centre, r: swatchR - 1 },
+      y: centre + size * 0.35,
+      name: { x: nameX, text: entry.name },
+      size: { x: nameX + entry.nameWidth + gap, text: entry.sizeText },
+    };
+  });
+  const rows = oneRow ? 1 : 2;
+  const height = legendTop + rows * rowHeight + (rows - 1) * VENN_LEGEND_ROW_GAP + VENN_LEGEND_PAD_BOTTOM;
+
+  return {
+    width: W,
+    height,
+    title: titleLayout,
+    circles: { a: { cx: cx0, cy, r: g.rA * scale }, b: { cx: cx1, cy, r: g.rB * scale } },
+    counts,
+    legend,
+  };
+}
+
+/** `hex` (#rrggbb) mixed with white: 0 keeps the colour, 1 is white. */
+function mixWithWhite(hex: string, amount: number): string {
+  const value = parseInt(hex.slice(1), 16);
+  return `#${[16, 8, 0]
+    .map((shift) => {
+      const channel = (value >> shift) & 255;
+      return Math.round(channel + (255 - channel) * amount)
+        .toString(16)
+        .padStart(2, '0');
+    })
+    .join('')}`;
+}
+
+function Venn({
+  nameA,
+  nameB,
+  onlyA,
+  both,
+  onlyB,
+  format,
+  title,
+  svgRef,
+}: VennSets & { format: ChartFormat; title: string; svgRef: RefObject<SVGSVGElement | null> }) {
+  const layout = useMemo(
+    () => vennLayout({ nameA, nameB, onlyA, both, onlyB }, format, title),
+    [nameA, nameB, onlyA, both, onlyB, format, title],
+  );
+  const { a: colorA, b: colorB } = format.colors;
+  const { title: titleStyle, labels: countStyle, legend: nameStyle } = format.text;
+  const countFamily = cssFontFamily(countStyle.fontFamily);
+  const nameFamily = cssFontFamily(nameStyle.fontFamily);
+  // The sizes are a lighter shade of the names' colour (slate-500 next to the default slate-700).
+  const sizeColor = mixWithWhite(nameStyle.fontColor, 0.25);
   return (
     <div className="flex w-full flex-col items-center">
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full max-w-[520px]" role="img" aria-label={`Venn diagram: ${onlyA} only in ${nameA}, ${both} shared, ${onlyB} only in ${nameB}`}>
-        <circle cx={cx0} cy={cy} r={g.rA * scale} fill={SERIES[0]} fillOpacity={0.16} stroke={SERIES[0]} strokeWidth={2} />
-        <circle cx={cx1} cy={cy} r={g.rB * scale} fill={SERIES[1]} fillOpacity={0.16} stroke={SERIES[1]} strokeWidth={2} />
-        {onlyA > 0 && (
-          <text x={nested && onlyB === 0 ? cx0 - g.rA * scale * 0.55 : xOnlyA} y={cy + 6} textAnchor="middle" fontSize={20} fontWeight={600} fill={INK.primary}>
-            {onlyA}
+      <svg
+        ref={svgRef}
+        width={layout.width}
+        height={layout.height}
+        viewBox={`0 0 ${layout.width} ${layout.height}`}
+        className="h-auto w-full max-w-[520px]"
+        role="img"
+        aria-label={`Venn diagram: ${onlyA} only in ${nameA}, ${both} shared, ${onlyB} only in ${nameB}`}
+        fontFamily={countFamily}
+      >
+        {layout.title && (
+          <text
+            x={layout.title.x}
+            y={layout.title.y}
+            fontSize={titleStyle.fontSize}
+            fontWeight={700}
+            fill={titleStyle.fontColor}
+            fontFamily={cssFontFamily(titleStyle.fontFamily)}
+          >
+            {layout.title.text}
           </text>
         )}
-        {both > 0 && (
-          <text x={xBoth} y={cy + 6} textAnchor="middle" fontSize={20} fontWeight={600} fill={INK.primary}>
-            {both}
+        <circle cx={layout.circles.a.cx} cy={layout.circles.a.cy} r={layout.circles.a.r} fill={colorA} fillOpacity={0.16} stroke={colorA} strokeWidth={2} />
+        <circle cx={layout.circles.b.cx} cy={layout.circles.b.cy} r={layout.circles.b.r} fill={colorB} fillOpacity={0.16} stroke={colorB} strokeWidth={2} />
+        {layout.counts.map((count) => (
+          <text
+            key={count.key}
+            x={count.x}
+            y={count.y}
+            textAnchor="middle"
+            fontSize={countStyle.fontSize}
+            fontWeight={600}
+            fill={countStyle.fontColor}
+            fontFamily={countFamily}
+          >
+            {count.value}
           </text>
-        )}
-        {onlyB > 0 && (
-          <text x={nested && onlyA === 0 ? cx1 + g.rB * scale * 0.55 : xOnlyB} y={cy + 6} textAnchor="middle" fontSize={20} fontWeight={600} fill={INK.primary}>
-            {onlyB}
-          </text>
-        )}
-      </svg>
-      <div className="mt-2 flex flex-wrap justify-center gap-x-6 gap-y-1 text-sm text-slate-700">
-        {[
-          { name: nameA, color: SERIES[0], size: onlyA + both },
-          { name: nameB, color: SERIES[1], size: onlyB + both },
-        ].map((s, i) => (
-          <span key={i} className="inline-flex items-center gap-2">
-            <span className="h-3 w-3 rounded-full border-2" style={{ borderColor: s.color, background: `${s.color}2e` }} />
-            <span className="font-medium">{s.name}</span>
-            <span className="tabular-nums text-slate-500">{s.size}</span>
-          </span>
         ))}
-      </div>
+        {layout.legend.map((entry) => {
+          const color = entry.key === 'a' ? colorA : colorB;
+          return (
+            <g key={entry.key}>
+              <circle cx={entry.swatch.cx} cy={entry.swatch.cy} r={entry.swatch.r} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={2} />
+              <text x={entry.name.x} y={entry.y} fontSize={nameStyle.fontSize} fontWeight={500} fill={nameStyle.fontColor} fontFamily={nameFamily}>
+                {entry.name.text}
+              </text>
+              <text x={entry.size.x} y={entry.y} fontSize={nameStyle.fontSize} fill={sizeColor} fontFamily={nameFamily}>
+                {entry.size.text}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
     </div>
+  );
+}
+
+/** The "Overlap" card: the Venn diagram with its Format drawer and Export menu (PNG, SVG, PDF). */
+function VennCard({
+  subtitle,
+  controls,
+  children,
+  ...sets
+}: VennSets & { subtitle: string; controls: ReactNode; children: ReactNode }) {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const exportAs = useCallback(async (format: ChartExportFormat) => {
+    if (!svgRef.current) throw new Error('The chart has not finished drawing yet.');
+    await exportSvgElement(svgRef.current, format, 'ivcca_pathway_overlap');
+  }, []);
+  const chart = useChartFormatting(VENN_SPEC, exportAs);
+  // Names the pair, so a custom title is dropped when other sets are compared.
+  const defaultTitle = `Overlap of ${sets.nameA} and ${sets.nameB}`;
+  return (
+    <Card
+      title="Overlap"
+      subtitle={subtitle}
+      actions={
+        <>
+          {controls}
+          <ChartActions chart={chart} onExport={exportAs} />
+        </>
+      }
+    >
+      {children}
+      <Venn {...sets} format={chart.applied} title={resolveTitle(chart.applied, defaultTitle)} svgRef={svgRef} />
+      <FormatDrawer chart={chart} defaultTitle={defaultTitle} />
+    </Card>
   );
 }
 
@@ -1149,10 +1763,9 @@ function CompareSets({ matrix }: { matrix: MatrixData }) {
         ) : (
           <div className="space-y-4">
             <div className="grid items-start gap-4 2xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-              <Card
-                title="Overlap"
+              <VennCard
                 subtitle={state.basis === 'listed' ? 'Gene symbols as listed' : 'Only genes found in the dataset'}
-                actions={
+                controls={
                   <Segmented
                     size="sm"
                     ariaLabel="Venn basis"
@@ -1164,13 +1777,17 @@ function CompareSets({ matrix }: { matrix: MatrixData }) {
                     ]}
                   />
                 }
+                nameA={setA.name}
+                nameB={setB.name}
+                onlyA={analysis.onlyA.length}
+                both={analysis.both.length}
+                onlyB={analysis.onlyB.length}
               >
                 <div className="mb-3 rounded-lg bg-slate-50 px-3 py-2">
                   <p className="text-base font-semibold text-slate-900">{rel.title}</p>
                   <p className="text-xs text-slate-600">{rel.detail}</p>
                 </div>
-                <Venn nameA={setA.name} nameB={setB.name} onlyA={analysis.onlyA.length} both={analysis.both.length} onlyB={analysis.onlyB.length} />
-              </Card>
+              </VennCard>
 
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-3">
@@ -1222,6 +1839,7 @@ function CompareSets({ matrix }: { matrix: MatrixData }) {
 
             {analysis.rows.length > 0 && analysis.cols.length > 0 && (
               <BlockHeatmap
+                spec={CROSS_HEATMAP_SPEC}
                 matrix={matrix}
                 rows={analysis.rows}
                 cols={analysis.cols}
